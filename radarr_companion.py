@@ -56,6 +56,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import webbrowser
 from collections import defaultdict
 from ctypes import wintypes
@@ -84,7 +85,7 @@ else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
     RESOURCE_DIR = BASE_DIR
 
-APP_VERSION = "2.0"
+APP_VERSION = "2.0.1"
 GITHUB_REPO = "jacosmitza/radarr_companion"
 DB_FILE = os.path.join(BASE_DIR, "radarr_companion.db")
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")  # Legacy JSON (auto-migrated to radarr_companion.db)
@@ -101,6 +102,34 @@ VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".m4v", ".mov", ".wmv", ".ts", ".m2t
 SUBTITLE_EXTENSIONS = {".srt", ".sub", ".idx", ".ass", ".ssa", ".vtt"}
 MIN_MOVIE_SIZE_BYTES = 50 * 1024 * 1024  # 50 MB threshold to ignore samples/trailers
 CROSS_DRIVE_FREE_BUFFER_BYTES = 100 * 1024 * 1024  # 100 MB safety buffer
+SAMPLE_DIR_NAMES = {"sample", "samples", "trailer", "trailers", "extras", "featurettes", "bonus"}
+SAMPLE_TOKEN_REGEX = re.compile(r"(^|[\s._\-\[\(])(sample|trailer)($|[\s._\-\]\)])", re.IGNORECASE)
+
+
+def is_sample_video_file(filepath):
+    """
+    Returns True if filepath is a sample/trailer/extras clip rather than a real movie:
+    - Resides inside a Sample / Samples / Trailer / Extras subfolder, OR
+    - Filename stem contains a standalone 'sample' or 'trailer' token (e.g. movie-sample.mkv),
+      unless the parent folder shares that title word AND the file is >= 300 MB (e.g. 'Trailer Park Boys').
+    """
+    if not filepath:
+        return True
+    norm_p = os.path.normpath(str(filepath))
+    parent_dir = os.path.dirname(norm_p)
+    parent_name = os.path.basename(parent_dir).strip().lower()
+    if parent_name in SAMPLE_DIR_NAMES:
+        return True
+    stem = os.path.splitext(os.path.basename(norm_p))[0]
+    if SAMPLE_TOKEN_REGEX.search(stem):
+        if SAMPLE_TOKEN_REGEX.search(parent_name):
+            try:
+                if os.path.exists(win_long_path(norm_p)) and os.path.getsize(win_long_path(norm_p)) >= 300 * 1024 * 1024:
+                    return False
+            except OSError:
+                pass
+        return True
+    return False
 
 DEFAULT_CONFIG = {
     "library_folders": [],
@@ -128,11 +157,14 @@ DEFAULT_CONFIG = {
     "collections_root_parent": "",  # Optional preset parent folder where new collection root folders are created
     "ignored_missing_folders": [],  # Configured folders deleted on an online drive that user chose to ignore
     "ignored_folders": [],  # Configured folders selectively ignored by the user (e.g. Waiting For / zz Missing)
+    "import_marked_folders": [],  # Folders intentionally moved from Library -> Download/Intake so Radarr sync won't re-add them
     "torrent_client_type": "none",  # "none", "qbittorrent", "transmission", "deluge"
     "torrent_client_url": "",  # e.g. "http://127.0.0.1:8080"
     "torrent_client_username": "",
     "torrent_client_password": "",  # Decrypted in memory only; stored DPAPI-encrypted on disk
-    "skip_zero_kb_movies": True  # Optionally skip moving movies with 0 KB / no file on disk
+    "skip_zero_kb_movies": True,  # Optionally skip moving movies with 0 KB / no file on disk
+    "auto_clear_completed_jobs": False,  # Automatically prune completed jobs from Job Queue history
+    "job_queue_sort": "newest"  # "newest" or "oldest"
 }
 
 LOG_LOCK = threading.Lock()
@@ -143,6 +175,9 @@ LOG_LINE_REGEX = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] \[([A-Z
 JOB_LOCK = threading.Lock()
 JOB_SEQ = 0
 JOB_HISTORY = []  # Most recent first, capped at 100 entries
+AUTO_CLEAR_COMPLETED_JOBS = False
+JOB_QUEUE_SORT = "newest"
+RETRY_SCHEDULER_LOCK = threading.Lock()
 ACTIVE_TRANSFER_LOCK = threading.Lock()
 ACTIVE_TRANSFER_PATHS = {}  # normcase(abspath) -> refcount of active moves/copies
 
@@ -272,6 +307,8 @@ def finish_job(job_id=None, final_status="Completed", state="completed"):
                     item["percent"] = 100 if state == "completed" else item.get("percent", 0)
                     item["finished_at"] = now_str
                     break
+        if AUTO_CLEAR_COMPLETED_JOBS and state == "completed":
+            JOB_HISTORY[:] = [j for j in JOB_HISTORY if j.get("state") != "completed"]
         JOB_STATE.update({
             "active": False,
             "status": final_status,
@@ -725,6 +762,19 @@ def init_local_db():
                     title TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS retry_move_queue (
+                    id TEXT PRIMARY KEY,
+                    action_type TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    source_path TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'waiting',
+                    reason TEXT NOT NULL DEFAULT '',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    last_attempt_at TEXT NOT NULL DEFAULT '',
+                    next_retry_at TEXT NOT NULL DEFAULT ''
+                );
                 """
             )
             # Ensure default collection priority slots exist
@@ -808,7 +858,18 @@ def load_config():
             for p in (merged.get("ignored_folders") or [])
             if str(p).strip()
         ]
+        merged["import_marked_folders"] = [
+            os.path.normpath(str(p).strip())
+            for p in (merged.get("import_marked_folders") or [])
+            if str(p).strip()
+        ]
         merged["skip_zero_kb_movies"] = bool(merged.get("skip_zero_kb_movies", True))
+        merged["auto_clear_completed_jobs"] = bool(merged.get("auto_clear_completed_jobs", False))
+        raw_sort = str(merged.get("job_queue_sort") or "newest").strip().lower()
+        merged["job_queue_sort"] = raw_sort if raw_sort in ("newest", "oldest") else "newest"
+        global AUTO_CLEAR_COMPLETED_JOBS, JOB_QUEUE_SORT
+        AUTO_CLEAR_COMPLETED_JOBS = merged["auto_clear_completed_jobs"]
+        JOB_QUEUE_SORT = merged["job_queue_sort"]
 
         needs_migration = False
         enc_key = str(data.get("radarr_api_key_encrypted") or "").strip()
@@ -902,12 +963,22 @@ def save_config(cfg):
             for p in (cfg.get("ignored_folders") or [])
             if str(p).strip()
         ],
+        "import_marked_folders": [
+            os.path.normpath(str(p).strip())
+            for p in (cfg.get("import_marked_folders") or [])
+            if str(p).strip()
+        ],
         "torrent_client_type": t_type,
         "torrent_client_url": t_url,
         "torrent_client_username": t_user,
         "torrent_client_password_encrypted": encrypted_tpass,
-        "skip_zero_kb_movies": bool(cfg.get("skip_zero_kb_movies", True))
+        "skip_zero_kb_movies": bool(cfg.get("skip_zero_kb_movies", True)),
+        "auto_clear_completed_jobs": bool(cfg.get("auto_clear_completed_jobs", False)),
+        "job_queue_sort": str(cfg.get("job_queue_sort") or "newest").strip().lower() if str(cfg.get("job_queue_sort") or "newest").strip().lower() in ("newest", "oldest") else "newest"
     }
+    global AUTO_CLEAR_COMPLETED_JOBS, JOB_QUEUE_SORT
+    AUTO_CLEAR_COMPLETED_JOBS = disk_payload["auto_clear_completed_jobs"]
+    JOB_QUEUE_SORT = disk_payload["job_queue_sort"]
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with DB_LOCK:
@@ -1185,6 +1256,36 @@ def toggle_folder_ignored(payload, cfg):
     return True, msg
 
 
+def move_library_folder_to_intake(payload, cfg):
+    """Moves a configured library folder over to download_folders (Intake) and marks it so Radarr sync won't re-add it."""
+    folder_path = os.path.normpath(str(payload.get("path") or "").strip())
+    if not folder_path:
+        return False, "Missing folder path."
+
+    norm_target = os.path.normcase(folder_path)
+    lib_folders = [os.path.normpath(p) for p in (cfg.get("library_folders") or []) if str(p).strip()]
+    dl_folders = [os.path.normpath(p) for p in (cfg.get("download_folders") or []) if str(p).strip()]
+    ignored_folders = [os.path.normpath(p) for p in (cfg.get("ignored_folders") or []) if str(p).strip()]
+    import_marked = [os.path.normpath(p) for p in (cfg.get("import_marked_folders") or []) if str(p).strip()]
+
+    new_lib = [p for p in lib_folders if os.path.normcase(p) != norm_target]
+    new_ignored = [p for p in ignored_folders if os.path.normcase(p) != norm_target]
+
+    if not any(os.path.normcase(p) == norm_target for p in dl_folders):
+        dl_folders.append(folder_path)
+    if not any(os.path.normcase(p) == norm_target for p in import_marked):
+        import_marked.append(folder_path)
+
+    cfg["library_folders"] = new_lib
+    cfg["download_folders"] = dl_folders
+    cfg["ignored_folders"] = new_ignored
+    cfg["import_marked_folders"] = import_marked
+    save_config(cfg)
+    msg = f"Moved to Download / Intake Folders: {folder_path}"
+    log_event(msg, "INFO")
+    return True, msg
+
+
 def register_movie_in_radarr(cfg, movie_title, year="", tmdb_id="", target_folder="", root_folder=""):
     """
     Looks up an unmapped movie via Radarr's /api/v3/movie/lookup and registers it into Radarr
@@ -1293,6 +1394,11 @@ def sync_root_folders_from_radarr(cfg):
         finish_job(jid, f"Root folder sync failed: {exc}", state="failed")
         raise
     existing_norm = {os.path.normcase(os.path.normpath(p)) for p in cfg.get("library_folders", [])}
+    import_marked_norm = {
+        os.path.normcase(os.path.normpath(p))
+        for p in (list(cfg.get("download_folders", [])) + list(cfg.get("import_marked_folders", [])))
+        if str(p).strip()
+    }
     merged_list = list(cfg.get("library_folders", []))
     added_count = 0
 
@@ -1302,6 +1408,8 @@ def sync_root_folders_from_radarr(cfg):
             continue
         norm_path = os.path.normpath(raw_path)
         norm_key = os.path.normcase(norm_path)
+        if norm_key in import_marked_norm:
+            continue
         if norm_key not in existing_norm:
             merged_list.append(norm_path)
             existing_norm.add(norm_key)
@@ -2111,10 +2219,10 @@ def scan_all_drives(cfg):
                     ext = os.path.splitext(fname)[1].lower()
                     if ext not in VIDEO_EXTENSIONS:
                         continue
-                    if "sample" in fname.lower() and "sample" not in os.path.basename(dirpath).lower():
+                    full_path = os.path.abspath(os.path.join(dirpath, fname))
+                    if is_sample_video_file(full_path):
                         continue
 
-                    full_path = os.path.abspath(os.path.join(dirpath, fname))
                     norm_key = os.path.normcase(full_path)
                     if norm_key in seen_paths:
                         continue
@@ -2187,7 +2295,21 @@ def scan_all_drives(cfg):
                 meta = item_copy.get("movie_meta") or {}
                 radarr_movie_id = item_copy.get("radarr_movie_id")
                 radarr_db_folder = os.path.normpath(meta.get("path") or "").strip()
-                radarr_db_valid = bool(radarr_db_folder) and is_path_within_configured_roots(radarr_db_folder, cfg)
+                radarr_db_in_ignored = False
+                if radarr_db_folder:
+                    norm_rdb = os.path.normcase(os.path.abspath(radarr_db_folder))
+                    for ign_r in ignored_folders_norm:
+                        try:
+                            if os.path.commonpath([norm_rdb, ign_r]) == ign_r:
+                                radarr_db_in_ignored = True
+                                break
+                        except ValueError:
+                            continue
+                radarr_db_valid = (
+                    bool(radarr_db_folder)
+                    and (not radarr_db_in_ignored)
+                    and is_path_within_configured_roots(radarr_db_folder, cfg)
+                )
 
                 if radarr_db_valid:
                     target_folder = radarr_db_folder
@@ -2294,9 +2416,14 @@ def scan_all_drives(cfg):
 
     duplicate_groups.sort(key=lambda g: g["title"].lower())
     intake_candidates.sort(key=lambda c: c["title"].lower())
+    empty_movie_folders = find_empty_movie_folders(
+        cfg,
+        radarr_index=radarr_index,
+        active_torrents=active_torrents if t_connected else []
+    )
     scan_summary = (
         f"Scan complete: {scanned_files} movie file(s) indexed, {len(duplicate_groups)} duplicate group(s), "
-        f"{len(intake_candidates)} stranded intake movie(s)."
+        f"{len(intake_candidates)} stranded intake movie(s), {len(empty_movie_folders)} no-video folder(s)."
     )
     finish_job(jid, scan_summary, state="completed")
     log_event(scan_summary, "INFO")
@@ -2308,7 +2435,8 @@ def scan_all_drives(cfg):
         "default_staging_folder": default_staging,
         "offline_roots": offline_roots,
         "duplicate_groups": duplicate_groups,
-        "intake_candidates": intake_candidates
+        "intake_candidates": intake_candidates,
+        "empty_movie_folders": empty_movie_folders
     }
 
 
@@ -2406,7 +2534,7 @@ def _cleanup_intake_clutter_after_import(source_folder, cfg):
         for fname in files:
             if os.path.splitext(fname)[1].lower() in VIDEO_EXTENSIONS:
                 fpath = os.path.join(root, fname)
-                if "sample" in fname.lower():
+                if is_sample_video_file(fpath):
                     continue
                 try:
                     if os.path.getsize(win_long_path(fpath)) >= MIN_MOVIE_SIZE_BYTES:
@@ -2436,6 +2564,258 @@ def _cleanup_intake_clutter_after_import(source_folder, cfg):
     return quarantined_count, removed_folder
 
 
+def _get_protected_root_norms(cfg):
+    """Returns normalized paths of all configured roots (never eligible to be pruned)."""
+    roots = []
+    for k in ("library_folders", "download_folders"):
+        for p in (cfg.get(k) or []):
+            if str(p).strip():
+                roots.append(os.path.normcase(os.path.abspath(str(p).strip())))
+    for k in ("staging_folder", "collections_root_parent"):
+        val = str(cfg.get(k) or "").strip()
+        if val:
+            roots.append(os.path.normcase(os.path.abspath(val)))
+    for cc in (cfg.get("custom_collections") or []):
+        rf = str((cc or {}).get("root_folder") or "").strip()
+        if rf:
+            roots.append(os.path.normcase(os.path.abspath(rf)))
+    return set(roots)
+
+
+def _is_protected_or_parent_root(folder_path, protected_norms):
+    """Returns True if folder_path is a configured root OR is a parent directory of any configured root."""
+    norm_f = os.path.normcase(os.path.abspath(folder_path))
+    if norm_f in protected_norms:
+        return True
+    prefix = norm_f.rstrip("\\/") + os.sep
+    for pr in protected_norms:
+        if pr.startswith(prefix):
+            return True
+    return False
+
+
+def _inspect_folder_for_video_media(folder_path):
+    """
+    Recursively inspects a movie folder.
+    Returns (has_video_media, leftover_count, leftover_bytes, sample_files).
+    """
+    has_video = False
+    leftover_count = 0
+    leftover_bytes = 0
+    sample_files = []
+    lp = win_long_path(folder_path)
+    for root, _, files in os.walk(lp):
+        for fname in files:
+            fpath = os.path.join(root, fname)
+            ext = os.path.splitext(fname)[1].lower()
+            try:
+                fsize = os.path.getsize(win_long_path(fpath))
+            except OSError:
+                fsize = 0
+            if ext in VIDEO_EXTENSIONS and fsize > 0 and not is_sample_video_file(fpath):
+                has_video = True
+                return True, 0, 0, []
+            leftover_count += 1
+            leftover_bytes += fsize
+            if len(sample_files) < 4:
+                sample_files.append(fname)
+    return has_video, leftover_count, leftover_bytes, sample_files
+
+
+def find_empty_movie_folders(cfg, radarr_index=None, active_torrents=None):
+    """
+    Scans immediate movie subfolders under online, non-ignored configured roots
+    and returns those containing zero video media files (VIDEO_EXTENSIONS).
+    Strictly skips configured roots, parent roots, quarantine, ignored folders,
+    active transfers, and actively seeding torrents.
+    """
+    protected_norms = _get_protected_root_norms(cfg)
+    ignored_norms = {
+        os.path.normcase(os.path.abspath(str(p).strip()))
+        for p in (cfg.get("ignored_folders") or [])
+        if str(p).strip()
+    }
+    radarr_by_path = (radarr_index or {}).get("by_path") or {}
+    active_torrents = active_torrents or []
+    system_skip = {"_radarrcompanion_quarantine", "$recycle.bin", "system volume information"}
+
+    scan_roots = []
+    seen_roots = set()
+    for role, folder_list in (
+        ("library", cfg.get("library_folders") or []),
+        ("download", cfg.get("download_folders") or []),
+        ("staging", [cfg.get("staging_folder")] if str(cfg.get("staging_folder") or "").strip() else [])
+    ):
+        for r in folder_list:
+            r_str = str(r or "").strip()
+            if not r_str:
+                continue
+            r_abs = os.path.abspath(r_str)
+            r_norm = os.path.normcase(r_abs)
+            if r_norm in seen_roots or r_norm in ignored_norms:
+                continue
+            if not os.path.isdir(win_long_path(r_abs)):
+                continue
+            seen_roots.add(r_norm)
+            scan_roots.append((role, r_abs))
+
+    empty_folders = []
+    seen_candidates = set()
+    for role, root_dir in scan_roots:
+        try:
+            with os.scandir(win_long_path(root_dir)) as it:
+                entries = list(it)
+        except OSError:
+            continue
+
+        for entry in entries:
+            try:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            name_low = entry.name.lower()
+            if name_low in system_skip or name_low.startswith("."):
+                continue
+            full_path = os.path.normpath(os.path.join(root_dir, entry.name))
+            norm_path = os.path.normcase(os.path.abspath(full_path))
+            if norm_path in seen_candidates or norm_path in ignored_norms:
+                continue
+            if _is_protected_or_parent_root(full_path, protected_norms):
+                continue
+            if _is_path_inside_quarantine(full_path, cfg):
+                continue
+            if is_path_in_active_transfer(full_path):
+                continue
+            if active_torrents and match_seeding_torrent(full_path, active_torrents):
+                continue
+
+            seen_candidates.add(norm_path)
+            has_video, leftover_count, leftover_bytes, sample_files = _inspect_folder_for_video_media(full_path)
+            if has_video:
+                continue
+
+            radarr_meta = radarr_by_path.get(norm_path)
+            empty_folders.append({
+                "path": full_path,
+                "name": entry.name,
+                "drive": get_drive_label(full_path),
+                "root_folder": root_dir,
+                "role": role,
+                "leftover_count": leftover_count,
+                "leftover_size_mb": round(leftover_bytes / (1024 ** 2), 2),
+                "sample_files": sample_files,
+                "radarr_tracked": bool(radarr_meta),
+                "radarr_title": (radarr_meta.get("title") if isinstance(radarr_meta, dict) else "") or ""
+            })
+
+    empty_folders.sort(key=lambda x: (x["drive"].lower(), x["path"].lower()))
+    return empty_folders
+
+
+def _prune_single_empty_movie_folder(folder_path, cfg, active_torrents=None):
+    """
+    Safely prunes a single movie folder ONLY if it lies strictly inside a configured root,
+    is not protected/ignored/locked/seeding, and contains zero video media files.
+    Any leftover non-video files (.nfo, .jpg, .srt, etc.) are safely quarantined first.
+    Returns (ok, message, quarantined_files_count).
+    """
+    folder_path = os.path.normpath(str(folder_path or "").strip())
+    if not folder_path:
+        return False, "Missing folder path.", 0
+    if not is_path_within_configured_roots(folder_path, cfg):
+        return False, f"Blocked: Path is outside configured roots ({folder_path}).", 0
+
+    protected_norms = _get_protected_root_norms(cfg)
+    if _is_protected_or_parent_root(folder_path, protected_norms):
+        return False, f"Blocked: Cannot prune a configured root folder ({folder_path}).", 0
+
+    ignored_norms = {
+        os.path.normcase(os.path.abspath(str(p).strip()))
+        for p in (cfg.get("ignored_folders") or [])
+        if str(p).strip()
+    }
+    norm_f = os.path.normcase(os.path.abspath(folder_path))
+    if norm_f in ignored_norms or _is_path_inside_quarantine(folder_path, cfg):
+        return False, f"Blocked: Folder is ignored or inside quarantine ({folder_path}).", 0
+    if is_path_in_active_transfer(folder_path):
+        return False, f"Skipped: Active file transfer in progress ({folder_path}).", 0
+    if active_torrents and match_seeding_torrent(folder_path, active_torrents):
+        return False, f"Skipped: Actively seeding in torrent client ({folder_path}).", 0
+
+    lp = win_long_path(folder_path)
+    if not os.path.isdir(lp):
+        return True, f"Already removed: {folder_path}", 0
+
+    has_video, _, _, _ = _inspect_folder_for_video_media(folder_path)
+    if has_video:
+        return False, f"Skipped: Folder contains video media ({folder_path}).", 0
+
+    quarantined_count = 0
+    for root, _, files in os.walk(lp, topdown=False):
+        for fname in files:
+            fpath = os.path.join(root, fname)
+            if is_file_locked(fpath):
+                return False, f"Skipped: Leftover file is locked ({fname}).", quarantined_count
+            try:
+                quarantine_file(fpath, cfg)
+                quarantined_count += 1
+            except Exception as exc:
+                return False, f"Failed to quarantine leftover file '{fname}': {exc}", quarantined_count
+        try:
+            if not os.listdir(win_long_path(root)):
+                os.rmdir(win_long_path(root))
+        except OSError as exc:
+            return False, f"Could not remove directory '{root}': {exc}", quarantined_count
+
+    if not os.path.exists(lp):
+        q_note = f" ({quarantined_count} leftover file(s) quarantined)" if quarantined_count else ""
+        log_event(f"Pruned no-video movie folder{q_note}: {folder_path}", "INFO")
+        return True, f"Pruned: {folder_path}{q_note}", quarantined_count
+    return False, f"Folder still exists after cleanup: {folder_path}", quarantined_count
+
+
+def prune_empty_movie_folders(paths, cfg):
+    """Prunes a batch of no-video movie folders safely, reporting progress in Job Queue."""
+    clean_paths = [os.path.normpath(str(p).strip()) for p in (paths or []) if str(p).strip()]
+    if not clean_paths:
+        return {"ok": False, "pruned": [], "skipped": [], "message": "No folders selected to prune."}
+
+    jid = begin_job("Prune Empty Movie Folders", f"Pruning {len(clean_paths)} folder(s)...", total=len(clean_paths))
+    t_conn, active_torrents, _ = fetch_active_torrent_paths(cfg)
+    active_list = active_torrents if t_conn else []
+    pruned = []
+    skipped = []
+    total_quarantined = 0
+
+    for idx, fpath in enumerate(clean_paths, 1):
+        update_job_progress(
+            overall_current=idx - 1,
+            overall_total=len(clean_paths),
+            status=f"Pruning ({idx}/{len(clean_paths)}): {os.path.basename(fpath)}"
+        )
+        ok, msg, q_cnt = _prune_single_empty_movie_folder(fpath, cfg, active_torrents=active_list)
+        total_quarantined += q_cnt
+        if ok:
+            pruned.append({"path": fpath, "message": msg})
+        else:
+            skipped.append({"path": fpath, "message": msg})
+
+    update_job_progress(overall_current=len(clean_paths), overall_total=len(clean_paths))
+    summary = f"Pruned {len(pruned)} no-video movie folder(s)"
+    if total_quarantined:
+        summary += f" ({total_quarantined} leftover non-video file(s) quarantined)"
+    if skipped:
+        summary += f" | {len(skipped)} skipped"
+    finish_job(jid, summary, state="completed" if pruned or not skipped else "failed")
+    return {
+        "ok": len(pruned) > 0 or len(skipped) == 0,
+        "pruned": pruned,
+        "skipped": skipped,
+        "message": summary
+    }
+
+
 def execute_intake_import(payload, cfg):
     """
     Sweeps a stranded new movie from a Download/Intake folder into the user's chosen staging root:
@@ -2459,6 +2839,13 @@ def execute_intake_import(payload, cfg):
         return False, f"Blocked: Source file is outside configured folders ({source_path})."
     if not os.path.exists(win_long_path(source_path)):
         return False, f"Source file no longer exists or drive is offline: {source_path}"
+    if is_sample_video_file(source_path):
+        return False, f"Blocked: '{os.path.basename(source_path)}' is a sample/trailer clip, not a full movie."
+    try:
+        if os.path.getsize(win_long_path(source_path)) < MIN_MOVIE_SIZE_BYTES:
+            return False, f"Blocked: '{os.path.basename(source_path)}' is below the minimum movie size threshold (50 MB)."
+    except OSError:
+        pass
     if is_file_locked(source_path):
         return False, f"File is currently locked by another process (e.g. torrent client): {os.path.basename(source_path)}"
     t_conn, active_torrents, _ = fetch_active_torrent_paths(cfg)
@@ -2874,9 +3261,25 @@ def execute_duplicate_resolution(payload, cfg):
             for lp in loser_paths:
                 quarantine_file(lp, cfg)
 
+        # Auto-prune any emptied source/loser movie folders left with no video media inside
+        pruned_dirs = []
+        candidate_dirs = set()
+        if winner_needs_move:
+            candidate_dirs.add(os.path.dirname(os.path.abspath(winner_path)))
+        for lp in loser_paths:
+            candidate_dirs.add(os.path.dirname(os.path.abspath(lp)))
+        target_norm = os.path.normcase(os.path.abspath(target_library_folder)) if target_library_folder else ""
+        for cand_dir in candidate_dirs:
+            if target_norm and os.path.normcase(cand_dir) == target_norm:
+                continue
+            p_ok, _, _ = _prune_single_empty_movie_folder(cand_dir, cfg)
+            if p_ok:
+                pruned_dirs.append(os.path.basename(cand_dir))
+
         radarr_res = trigger_radarr_rescan(cfg, radarr_movie_id=radarr_movie_id, movie_title_hint=movie_title)
+        prune_note = f" Pruned {len(pruned_dirs)} empty folder(s)." if pruned_dirs else ""
         reset_job_progress(f"Duplicate swap complete: {movie_title}")
-        return True, f"Completed successfully. {radarr_res['detail']}"
+        return True, f"Completed successfully.{prune_note} {radarr_res['detail']}"
 
     except Exception as exc:
         reset_job_progress(f"Swap failed: {movie_title}")
@@ -3033,6 +3436,12 @@ def fetch_collections_overview(cfg):
         roots_out.sort(key=lambda r: (r["drive"].lower(), r["path"].lower()))
 
         ignored_keys = set(normalise_collection_ignores(cfg.get("collection_location_ignores", [])))
+        ignored_folders_norm = {
+            os.path.normcase(os.path.abspath(p))
+            for p in (cfg.get("ignored_folders") or [])
+            if str(p).strip()
+        }
+        skip_zero_kb = bool(cfg.get("skip_zero_kb_movies", True))
 
         # Build Custom Collections first so movies managed by Custom Collections (especially
         # custom-tagged collections) are excluded from general Native Radarr collection scanning.
@@ -3074,16 +3483,20 @@ def fetch_collections_overview(cfg):
                 mv_root_norm = os.path.normcase(os.path.abspath(mv_copy["root_folder"])) if mv_copy.get("root_folder") else ""
                 ignore_key = f"{coll_key}:{mv_copy['tmdb_id']}".lower()
                 is_ignored = ignore_key in ignored_keys
+                is_zero_kb = bool(skip_zero_kb and int(mv_copy.get("size_bytes") or 0) <= 0)
+                in_ignored_folder = bool(mv_root_norm and mv_root_norm in ignored_folders_norm)
                 is_misplaced = bool(inferred_root_norm and mv_root_norm != inferred_root_norm)
-                mv_copy["in_collection_root"] = (not is_misplaced) or is_ignored
+                mv_copy["in_collection_root"] = (not is_misplaced) or is_ignored or is_zero_kb or in_ignored_folder
                 mv_copy["location_ignored"] = is_ignored
+                mv_copy["zero_kb_skipped"] = is_zero_kb
+                mv_copy["in_ignored_folder"] = in_ignored_folder
                 mv_copy["ignore_key"] = ignore_key
-                if is_ignored:
+                if is_ignored or in_ignored_folder:
                     ignored_count += 1
-                elif is_misplaced:
+                elif is_misplaced and not is_zero_kb:
                     misplaced_count += 1
                 cmovies.append(mv_copy)
-            drives = sorted({mv["drive"] for mv in cmovies if mv["drive"]})
+            drives = sorted({mv["drive"] for mv in cmovies if mv["drive"] and not mv.get("zero_kb_skipped")})
             total_gb = round(sum(mv["size_bytes"] for mv in cmovies) / (1024 ** 3), 2)
             custom_out.append({
                 "id": cd["id"],
@@ -3127,16 +3540,20 @@ def fetch_collections_overview(cfg):
                 mv_root_norm = os.path.normcase(os.path.abspath(mv_copy["root_folder"])) if mv_copy.get("root_folder") else ""
                 ignore_key = f"{coll_key}:{mv_copy['tmdb_id']}".lower()
                 is_ignored = ignore_key in ignored_keys
+                is_zero_kb = bool(skip_zero_kb and int(mv_copy.get("size_bytes") or 0) <= 0)
+                in_ignored_folder = bool(mv_root_norm and mv_root_norm in ignored_folders_norm)
                 is_misplaced = bool(coll_root_norm and mv_root_norm != coll_root_norm)
-                mv_copy["in_collection_root"] = (not is_misplaced) or is_ignored
+                mv_copy["in_collection_root"] = (not is_misplaced) or is_ignored or is_zero_kb or in_ignored_folder
                 mv_copy["location_ignored"] = is_ignored
+                mv_copy["zero_kb_skipped"] = is_zero_kb
+                mv_copy["in_ignored_folder"] = in_ignored_folder
                 mv_copy["ignore_key"] = ignore_key
-                if is_ignored:
+                if is_ignored or in_ignored_folder:
                     ignored_count += 1
-                elif is_misplaced:
+                elif is_misplaced and not is_zero_kb:
                     misplaced_count += 1
                 cmovies.append(mv_copy)
-            drives = sorted({mv["drive"] for mv in cmovies if mv["drive"]})
+            drives = sorted({mv["drive"] for mv in cmovies if mv["drive"] and not mv.get("zero_kb_skipped")})
             total_gb = round(sum(mv["size_bytes"] for mv in cmovies) / (1024 ** 3), 2)
             native_out.append({
                 "id": c.get("id"),
@@ -5201,6 +5618,322 @@ def maintenance_scheduler_loop():
             log_event(f"Library Maintenance scheduler error: {exc}", "WARN")
 
 
+# --- LOCKED MOVIE RETRY SCHEDULE ENGINE (SQLITE PERSISTED) ---
+def list_retry_schedule(include_finished=False):
+    """Returns scheduled retry-move items from local SQLite DB."""
+    if not DB_INITIALISED or not os.path.exists(DB_FILE):
+        init_local_db()
+    with DB_LOCK:
+        conn = _get_db_conn()
+        try:
+            if include_finished:
+                rows = conn.execute(
+                    "SELECT * FROM retry_move_queue ORDER BY created_at DESC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM retry_move_queue WHERE status IN ('waiting', 'retrying', 'failed') ORDER BY created_at ASC"
+                ).fetchall()
+        finally:
+            conn.close()
+    items = []
+    for r in rows:
+        try:
+            payload_obj = json.loads(r["payload_json"])
+        except Exception:
+            payload_obj = {}
+        items.append({
+            "id": r["id"],
+            "action_type": r["action_type"],
+            "title": r["title"],
+            "source_path": r["source_path"],
+            "payload": payload_obj,
+            "status": r["status"],
+            "reason": r["reason"],
+            "attempts": int(r["attempts"] or 0),
+            "created_at": r["created_at"],
+            "last_attempt_at": r["last_attempt_at"],
+            "next_retry_at": r["next_retry_at"]
+        })
+    return items
+
+
+def add_to_retry_schedule(action_type, title, source_path, payload, reason=""):
+    """Adds a locked/seeding movie move to the persistent retry schedule (deduplicated)."""
+    action_type = str(action_type or "").strip().lower()
+    if action_type not in ("intake_import", "duplicate_swap"):
+        return False, "Unsupported retry action type.", None
+    title = str(title or "").strip() or os.path.basename(str(source_path or "Movie"))
+    source_path = os.path.normpath(str(source_path or "").strip())
+    if not source_path:
+        return False, "Missing source file path for retry schedule.", None
+    if not isinstance(payload, dict):
+        return False, "Invalid move payload for retry schedule.", None
+
+    if not DB_INITIALISED or not os.path.exists(DB_FILE):
+        init_local_db()
+
+    now_dt = datetime.now()
+    now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    next_str = (now_dt + timedelta(seconds=60)).strftime("%Y-%m-%d %H:%M:%S")
+    norm_src = os.path.normcase(source_path)
+
+    with DB_LOCK:
+        conn = _get_db_conn()
+        try:
+            existing_rows = conn.execute(
+                "SELECT id, source_path FROM retry_move_queue WHERE action_type = ? AND status IN ('waiting', 'retrying')",
+                (action_type,)
+            ).fetchall()
+            for ex in existing_rows:
+                if os.path.normcase(os.path.normpath(ex["source_path"])) == norm_src:
+                    conn.execute(
+                        "UPDATE retry_move_queue SET payload_json = ?, reason = ?, next_retry_at = ? WHERE id = ?",
+                        (json.dumps(payload), str(reason or "Waiting for file lock to clear"), next_str, ex["id"])
+                    )
+                    conn.commit()
+                    return True, f"Already scheduled for auto-retry: {title}", ex["id"]
+
+            rid = f"retry_{uuid.uuid4().hex[:12]}"
+            conn.execute(
+                """
+                INSERT INTO retry_move_queue
+                (id, action_type, title, source_path, payload_json, status, reason, attempts, created_at, last_attempt_at, next_retry_at)
+                VALUES (?, ?, ?, ?, ?, 'waiting', ?, 0, ?, '', ?)
+                """,
+                (
+                    rid,
+                    action_type,
+                    title,
+                    source_path,
+                    json.dumps(payload),
+                    str(reason or "File locked / seeding — waiting for lock to clear"),
+                    now_str,
+                    next_str
+                )
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    log_event(f"Scheduled locked movie for automatic retry move: {title} ({action_type})", "INFO")
+    return True, f"Added '{title}' to automatic retry schedule (checks every 60s until unlocked).", rid
+
+
+def cancel_retry_schedule_item(retry_id):
+    """Cancels and removes a scheduled retry-move item by ID."""
+    rid = str(retry_id or "").strip()
+    if not rid:
+        return False, "Missing retry item ID."
+    if not DB_INITIALISED or not os.path.exists(DB_FILE):
+        init_local_db()
+    with DB_LOCK:
+        conn = _get_db_conn()
+        try:
+            row = conn.execute("SELECT title FROM retry_move_queue WHERE id = ?", (rid,)).fetchone()
+            if not row:
+                return False, "Scheduled retry item not found."
+            conn.execute("DELETE FROM retry_move_queue WHERE id = ?", (rid,))
+            conn.commit()
+        finally:
+            conn.close()
+    log_event(f"Cancelled scheduled retry move: {row['title']}", "INFO")
+    return True, f"Cancelled scheduled retry for '{row['title']}'."
+
+
+def clear_completed_retry_items():
+    """Removes completed/failed/cancelled items from retry_move_queue."""
+    if not DB_INITIALISED or not os.path.exists(DB_FILE):
+        init_local_db()
+    with DB_LOCK:
+        conn = _get_db_conn()
+        try:
+            conn.execute("DELETE FROM retry_move_queue WHERE status IN ('completed', 'failed', 'cancelled')")
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _update_retry_row(retry_id, **fields):
+    """Updates columns of a single retry_move_queue row safely."""
+    allowed = {"status", "reason", "attempts", "last_attempt_at", "next_retry_at"}
+    cols = [k for k in fields.keys() if k in allowed]
+    if not cols:
+        return
+    set_clause = ", ".join(f"{c} = ?" for c in cols)
+    vals = [fields[c] for c in cols] + [retry_id]
+    with DB_LOCK:
+        conn = _get_db_conn()
+        try:
+            conn.execute(f"UPDATE retry_move_queue SET {set_clause} WHERE id = ?", vals)
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def process_retry_schedule_once(only_id=None, force_due=False):
+    """
+    Checks due locked-movie retry items and executes moves once locks & torrent seeding clear.
+    Returns summary dict: {checked, succeeded, still_locked, failed}.
+    """
+    summary = {"checked": 0, "succeeded": 0, "still_locked": 0, "failed": 0}
+    if not RETRY_SCHEDULER_LOCK.acquire(blocking=False):
+        return summary
+    try:
+        with JOB_LOCK:
+            if JOB_STATE.get("active"):
+                return summary
+
+        items = list_retry_schedule(include_finished=False)
+        if only_id:
+            items = [it for it in items if it["id"] == only_id]
+        else:
+            items = [it for it in items if it["status"] == "waiting"]
+
+        if not items:
+            return summary
+
+        cfg = load_config()
+        now_dt = datetime.now()
+        now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+        next_str = (now_dt + timedelta(seconds=60)).strftime("%Y-%m-%d %H:%M:%S")
+
+        due_items = []
+        for it in items:
+            if force_due or only_id or not it.get("next_retry_at"):
+                due_items.append(it)
+            else:
+                try:
+                    n_dt = datetime.strptime(it["next_retry_at"], "%Y-%m-%d %H:%M:%S")
+                    if now_dt >= n_dt:
+                        due_items.append(it)
+                except Exception:
+                    due_items.append(it)
+
+        if not due_items:
+            return summary
+
+        t_conn, active_torrents, _ = fetch_active_torrent_paths(cfg)
+
+        for it in due_items:
+            with JOB_LOCK:
+                if JOB_STATE.get("active"):
+                    break
+            summary["checked"] += 1
+            rid = it["id"]
+            atype = it["action_type"]
+            title = it["title"]
+            payload = it.get("payload") or {}
+            attempts = int(it.get("attempts") or 0) + 1
+
+            # Determine paths to check for existence & lock/seeding
+            if atype == "intake_import":
+                check_paths = [payload.get("source_path") or it["source_path"]]
+            else:
+                check_paths = [payload.get("winner_path") or it["source_path"]] + list(payload.get("loser_paths") or [])
+            check_paths = [p for p in check_paths if p and str(p).strip()]
+
+            missing_paths = [p for p in check_paths if not os.path.exists(win_long_path(p))]
+            if missing_paths:
+                _update_retry_row(
+                    rid,
+                    status="completed",
+                    reason="Source file already moved or no longer exists.",
+                    attempts=attempts,
+                    last_attempt_at=now_str,
+                    next_retry_at=""
+                )
+                log_event(f"Retry schedule cleared for '{title}': source file already moved/removed.", "INFO")
+                summary["succeeded"] += 1
+                continue
+
+            locked_reason = ""
+            for p in check_paths:
+                if is_file_locked(p):
+                    locked_reason = f"Still locked by another process: {os.path.basename(p)}"
+                    break
+                if t_conn:
+                    hit = match_seeding_torrent(p, active_torrents)
+                    if hit:
+                        locked_reason = f"Still {hit['state']} in {hit['client']} (ratio {hit['ratio']})"
+                        break
+
+            if locked_reason:
+                _update_retry_row(
+                    rid,
+                    status="waiting",
+                    reason=locked_reason,
+                    attempts=attempts,
+                    last_attempt_at=now_str,
+                    next_retry_at=next_str
+                )
+                summary["still_locked"] += 1
+                continue
+
+            _update_retry_row(
+                rid,
+                status="retrying",
+                reason="Unlocked — executing scheduled move...",
+                attempts=attempts,
+                last_attempt_at=now_str
+            )
+            try:
+                if atype == "intake_import":
+                    ok, msg = execute_intake_import(payload, cfg)
+                else:
+                    ok, msg = execute_duplicate_resolution(payload, cfg)
+            except Exception as exc:
+                ok, msg = False, str(exc)
+
+            if ok:
+                _update_retry_row(
+                    rid,
+                    status="completed",
+                    reason=msg,
+                    attempts=attempts,
+                    last_attempt_at=now_str,
+                    next_retry_at=""
+                )
+                log_event(f"Scheduled retry move succeeded for '{title}': {msg}", "INFO")
+                summary["succeeded"] += 1
+            else:
+                low_msg = str(msg or "").lower()
+                if "locked" in low_msg or "seeding" in low_msg or "downloading" in low_msg or "offline" in low_msg:
+                    _update_retry_row(
+                        rid,
+                        status="waiting",
+                        reason=msg,
+                        attempts=attempts,
+                        last_attempt_at=now_str,
+                        next_retry_at=next_str
+                    )
+                    summary["still_locked"] += 1
+                else:
+                    _update_retry_row(
+                        rid,
+                        status="failed",
+                        reason=msg,
+                        attempts=attempts,
+                        last_attempt_at=now_str,
+                        next_retry_at=""
+                    )
+                    log_event(f"Scheduled retry move failed for '{title}': {msg}", "WARN")
+                    summary["failed"] += 1
+        return summary
+    finally:
+        RETRY_SCHEDULER_LOCK.release()
+
+
+def retry_scheduler_loop():
+    """Background daemon loop polling every 30s to retry locked movie moves once unlocked."""
+    while True:
+        time.sleep(30)
+        try:
+            process_retry_schedule_once()
+        except Exception as exc:
+            log_event(f"Locked-movie retry scheduler error: {exc}", "WARN")
+
+
 def open_native_windows_dialog(mode="folder", title="Select Path"):
     """
     Opens a native Windows Explorer picker dialog (folder or executable) via PowerShell
@@ -5345,6 +6078,10 @@ class CompanionHandler(BaseHTTPRequestHandler):
             self._send_json(evaluate_routing_preview(cfg))
             return
 
+        if self.path == "/api/retry_schedule":
+            self._send_json({"ok": True, "items": list_retry_schedule(include_finished=False)})
+            return
+
         if self.path == "/api/job_status":
             with JOB_LOCK:
                 job_copy = dict(JOB_STATE)
@@ -5366,6 +6103,9 @@ class CompanionHandler(BaseHTTPRequestHandler):
                     })
             job_copy["history"] = history_copy
             job_copy["active_count"] = 1 if job_copy.get("active") else 0
+            job_copy["auto_clear_completed_jobs"] = bool(AUTO_CLEAR_COMPLETED_JOBS)
+            job_copy["job_queue_sort"] = JOB_QUEUE_SORT
+            job_copy["retry_schedule"] = list_retry_schedule(include_finished=False)
             job_copy["server_instance_id"] = SERVER_INSTANCE_ID
             self._send_json(job_copy)
             return
@@ -5379,44 +6119,19 @@ class CompanionHandler(BaseHTTPRequestHandler):
                 incoming = self._read_json()
                 current = load_config()
                 clear_key = bool(incoming.pop("clear_api_key", False))
+                merged_cfg = dict(current)
+                merged_cfg.update(incoming)
                 if clear_key:
-                    incoming["radarr_api_key"] = ""
+                    merged_cfg["radarr_api_key"] = ""
                 elif not str(incoming.get("radarr_api_key") or "").strip():
-                    incoming["radarr_api_key"] = current.get("radarr_api_key", "")
+                    merged_cfg["radarr_api_key"] = current.get("radarr_api_key", "")
                 if not str(incoming.get("torrent_client_password") or "").strip():
-                    incoming["torrent_client_password"] = current.get("torrent_client_password", "")
-                for t_key in ("torrent_client_type", "torrent_client_url", "torrent_client_username"):
-                    if t_key not in incoming:
-                        incoming[t_key] = current.get(t_key, DEFAULT_CONFIG[t_key])
-                if "staging_folder" not in incoming:
-                    incoming["staging_folder"] = current.get("staging_folder", "")
-                if "cached_naming_format" not in incoming:
-                    incoming["cached_naming_format"] = current.get("cached_naming_format", "")
-                for maint_key in (
-                    "maintenance_enabled",
-                    "maintenance_schedule",
-                    "maintenance_day_of_week",
-                    "maintenance_day_of_month",
-                    "maintenance_time",
-                    "contig_path",
-                    "maintenance_engine",
-                    "maintenance_engine_path",
-                    "maintenance_drive_media_types",
-                    "maintenance_drive_overrides",
-                    "maintenance_last_run",
-                    "custom_collections",
-                    "collection_location_ignores",
-                    "ignored_missing_folders",
-                    "ignored_folders",
-                    "skip_zero_kb_movies"
-                ):
-                    if maint_key not in incoming:
-                        incoming[maint_key] = current.get(maint_key, DEFAULT_CONFIG[maint_key])
-                saved = save_config(incoming)
+                    merged_cfg["torrent_client_password"] = current.get("torrent_client_password", "")
+                saved = save_config(merged_cfg)
                 removed, _ = trim_log_file(saved["log_retention_days"])
                 key_status_msg = "API key cleared" if clear_key else "API key DPAPI-encrypted"
                 log_event(
-                    f"Settings saved to {CONFIG_FILE} ({key_status_msg} | Log retention: {saved['log_retention_days']}d, trimmed {removed} old line(s)).",
+                    f"Settings saved to {DB_FILE} ({key_status_msg} | Log retention: {saved['log_retention_days']}d, trimmed {removed} old line(s)).",
                     "INFO"
                 )
                 self._send_json({
@@ -5436,7 +6151,7 @@ class CompanionHandler(BaseHTTPRequestHandler):
                 self._send_json({
                     "ok": True,
                     "has_api_key": False,
-                    "message": "Saved Radarr API key cleared from config.json.",
+                    "message": "Saved Radarr API key cleared from radarr_companion.db.",
                     "folder_status": get_folder_statuses(saved)
                 })
             except Exception as exc:
@@ -5556,14 +6271,23 @@ class CompanionHandler(BaseHTTPRequestHandler):
             cfg = load_config()
             payload = self._read_json()
             ok, msg = execute_duplicate_resolution(payload, cfg)
-            self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
+            is_lock_err = (not ok) and any(k in str(msg).lower() for k in ("locked", "seeding", "downloading"))
+            self._send_json({"ok": ok, "message": msg, "locked": is_lock_err}, status=200 if ok else 400)
             return
 
         if self.path == "/api/intake/import":
             cfg = load_config()
             payload = self._read_json()
             ok, msg = execute_intake_import(payload, cfg)
-            self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
+            is_lock_err = (not ok) and any(k in str(msg).lower() for k in ("locked", "seeding", "downloading"))
+            self._send_json({"ok": ok, "message": msg, "locked": is_lock_err}, status=200 if ok else 400)
+            return
+
+        if self.path == "/api/empty_folders/prune":
+            cfg = load_config()
+            payload = self._read_json()
+            res = prune_empty_movie_folders(payload.get("paths") or [], cfg)
+            self._send_json(res, status=200 if res.get("ok") else 400)
             return
 
         if self.path == "/api/maintenance/config":
@@ -5588,7 +6312,7 @@ class CompanionHandler(BaseHTTPRequestHandler):
                     f"Drives: {saved['maintenance_drive_media_types']} | Next: {status_payload['next_run']}).",
                     "INFO"
                 )
-                self._send_json({"ok": True, "message": "Library Maintenance settings & drive types saved to config.json.", "maintenance": status_payload})
+                self._send_json({"ok": True, "message": "Library Maintenance settings & drive types saved to radarr_companion.db.", "maintenance": status_payload})
             except Exception as exc:
                 log_event(f"Failed to save Library Maintenance settings: {exc}", "ERROR")
                 self._send_json({"ok": False, "message": f"Save failed: {exc}"}, status=500)
@@ -5808,9 +6532,86 @@ class CompanionHandler(BaseHTTPRequestHandler):
             }, status=200 if ok else 400)
             return
 
+        if self.path == "/api/folder/move_to_intake":
+            cfg = load_config()
+            payload = self._read_json()
+            ok, msg = move_library_folder_to_intake(payload, cfg)
+            updated_cfg = load_config()
+            self._send_json({
+                "ok": ok,
+                "message": msg,
+                "library_folders": updated_cfg["library_folders"],
+                "download_folders": updated_cfg["download_folders"],
+                "folder_status": get_folder_statuses(updated_cfg)
+            }, status=200 if ok else 400)
+            return
+
+        if self.path == "/api/retry_schedule/add":
+            payload = self._read_json()
+            ok, msg, rid = add_to_retry_schedule(
+                payload.get("action_type"),
+                payload.get("title"),
+                payload.get("source_path"),
+                payload.get("payload"),
+                payload.get("reason", "")
+            )
+            self._send_json({
+                "ok": ok,
+                "id": rid,
+                "message": msg,
+                "items": list_retry_schedule(include_finished=False)
+            }, status=200 if ok else 400)
+            return
+
+        if self.path == "/api/retry_schedule/cancel":
+            payload = self._read_json()
+            ok, msg = cancel_retry_schedule_item(payload.get("id"))
+            self._send_json({
+                "ok": ok,
+                "message": msg,
+                "items": list_retry_schedule(include_finished=False)
+            }, status=200 if ok else 400)
+            return
+
+        if self.path == "/api/retry_schedule/retry_now":
+            payload = self._read_json()
+            target_id = str(payload.get("id") or "").strip() or None
+            threading.Thread(
+                target=process_retry_schedule_once,
+                kwargs={"only_id": target_id, "force_due": True},
+                daemon=True
+            ).start()
+            self._send_json({
+                "ok": True,
+                "message": "Triggered immediate lock check and retry."
+            })
+            return
+
+        if self.path == "/api/jobs/settings":
+            cfg = load_config()
+            payload = self._read_json()
+            if "auto_clear_completed_jobs" in payload:
+                cfg["auto_clear_completed_jobs"] = bool(payload.get("auto_clear_completed_jobs"))
+            if "job_queue_sort" in payload:
+                sort_val = str(payload.get("job_queue_sort") or "newest").strip().lower()
+                if sort_val in ("newest", "oldest"):
+                    cfg["job_queue_sort"] = sort_val
+            saved = save_config(cfg)
+            if saved.get("auto_clear_completed_jobs"):
+                with JOB_LOCK:
+                    JOB_HISTORY[:] = [j for j in JOB_HISTORY if j.get("state") != "completed"]
+            self._send_json({
+                "ok": True,
+                "auto_clear_completed_jobs": saved["auto_clear_completed_jobs"],
+                "job_queue_sort": saved["job_queue_sort"],
+                "message": "Job queue preferences saved."
+            })
+            return
+
         if self.path == "/api/jobs/clear":
             with JOB_LOCK:
                 JOB_HISTORY[:] = [j for j in JOB_HISTORY if j.get("state") == "running"]
+            clear_completed_retry_items()
             self._send_json({"ok": True, "message": "Cleared completed job history."})
             return
 
@@ -5855,8 +6656,43 @@ class CompanionHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
-def list_windows_drives_for_browser():
-    """Returns a sorted list of accessible mounted drives on Windows with free/total GB."""
+_BROWSER_DRIVES_CACHE = {"ts": 0.0, "drives": []}
+_BROWSER_DRIVES_LOCK = threading.Lock()
+
+
+def _probe_single_windows_drive(root):
+    """Probes a single Windows drive root for accessibility and free/total GB."""
+    try:
+        if not os.path.isdir(root):
+            return None
+        free_gb = total_gb = None
+        try:
+            usage = shutil.disk_usage(root)
+            free_gb = round(usage.free / (1024 ** 3), 1)
+            total_gb = round(usage.total / (1024 ** 3), 1)
+        except OSError:
+            pass
+        return {
+            "name": root,
+            "path": root,
+            "free_gb": free_gb,
+            "total_gb": total_gb
+        }
+    except Exception:
+        return None
+
+
+def list_windows_drives_for_browser(force_refresh=False):
+    """
+    Returns a sorted list of accessible mounted drives on Windows with free/total GB.
+    Uses GetDriveTypeW pre-filtering, parallel short-timeout probing (1.5s budget),
+    and a 30-second cache so sleeping HDDs or disconnected network shares never hang the UI.
+    """
+    now_ts = time.time()
+    with _BROWSER_DRIVES_LOCK:
+        if (not force_refresh) and _BROWSER_DRIVES_CACHE["drives"] and (now_ts - _BROWSER_DRIVES_CACHE["ts"] < 30.0):
+            return list(_BROWSER_DRIVES_CACHE["drives"])
+
     drives = []
     if os.name == "nt":
         try:
@@ -5864,24 +6700,43 @@ def list_windows_drives_for_browser():
             letters = [chr(65 + i) for i in range(26) if bitmask & (1 << i)]
         except Exception:
             letters = [chr(c) for c in range(ord("A"), ord("Z") + 1)]
+
+        candidate_roots = []
         for letter in letters:
             root = f"{letter}:\\"
-            if os.path.isdir(root):
-                free_gb = total_gb = None
-                try:
-                    usage = shutil.disk_usage(root)
-                    free_gb = round(usage.free / (1024 ** 3), 1)
-                    total_gb = round(usage.total / (1024 ** 3), 1)
-                except OSError:
-                    pass
-                drives.append({
-                    "name": root,
-                    "path": root,
-                    "free_gb": free_gb,
-                    "total_gb": total_gb
-                })
+            try:
+                # 1 = DRIVE_NO_ROOT_DIR, 5 = DRIVE_CDROM -> skip instantly without spinning up media
+                dtype = ctypes.windll.kernel32.GetDriveTypeW(root)
+                if dtype in (1, 5):
+                    continue
+            except Exception:
+                pass
+            candidate_roots.append(root)
+
+        if candidate_roots:
+            from concurrent.futures import ThreadPoolExecutor
+            pool = ThreadPoolExecutor(max_workers=min(12, len(candidate_roots)))
+            try:
+                fut_map = {pool.submit(_probe_single_windows_drive, r): r for r in candidate_roots}
+                deadline = time.time() + 1.5
+                for fut, root in fut_map.items():
+                    rem = max(0.05, deadline - time.time())
+                    try:
+                        item = fut.result(timeout=rem)
+                        if item:
+                            drives.append(item)
+                    except Exception:
+                        # Timed-out sleeping/disconnected drive: include root without blocking UI
+                        drives.append({"name": root, "path": root, "free_gb": None, "total_gb": None})
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+        drives.sort(key=lambda d: d["name"].lower())
     else:
         drives.append({"name": "/", "path": "/", "free_gb": None, "total_gb": None})
+
+    with _BROWSER_DRIVES_LOCK:
+        _BROWSER_DRIVES_CACHE["ts"] = time.time()
+        _BROWSER_DRIVES_CACHE["drives"] = list(drives)
     return drives
 
 
@@ -6360,6 +7215,9 @@ if __name__ == "__main__":
 
     scheduler_thread = threading.Thread(target=maintenance_scheduler_loop, daemon=True)
     scheduler_thread.start()
+
+    retry_thread = threading.Thread(target=retry_scheduler_loop, daemon=True)
+    retry_thread.start()
 
     if "--no-browser" not in sys.argv:
         fresh_url = f"{dashboard_url}/?_t={int(time.time())}"

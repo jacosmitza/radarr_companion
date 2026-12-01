@@ -1,4 +1,4 @@
-# Radarr Companion (v2.0)
+# Radarr Companion (v2.0.1)
 
 **A 100% local-first Windows 10/11 Pro utility extending Radarr v3 for multi-drive movie libraries, smart duplicate elimination, stranded intake triage, collection management, and spinning-HDD maintenance.**
 
@@ -85,6 +85,7 @@ pyinstaller --clean --noconfirm RadarrCompanion.spec
 
 ## Version History
 
+- **v2.0.1 (2026-11-27)** — Fixed Collections Manager (`fetch_collections_overview()` + `executeBulkMove()`) so **0 KB / unreleased movies** (when `skip_zero_kb_movies` is enabled) and movies located inside **user-ignored folders** (e.g., *Waiting For* / *Missing*) are no longer flagged as `OUTSIDE ROOT` or included in Bulk Move queues.
 - **v2.0 (2026-11-27)** — Major architecture & workflow milestone:
   - **Local SQLite Database (`radarr_companion.db`):** Transitioned local storage from `config.json` to an embedded WAL-mode SQLite database with automatic one-time migration (preserving `config.json.migrated.bak`) and DPAPI-encrypted secret storage.
   - **Routing Flows & Rules Engine:** Added a priority-ordered movie routing system with built-in **Collection Priority Slots** (*Custom Collections*, *Multi-Movie Native Collections*, and *Single-Release Collections*) that can be ranked above or below normal genre/rating/language/tag/year rules, plus one-click import of Radarr's saved Custom Filters (`/api/v3/customfilter`), dry-run preview, per-movie ignore, and queued Robocopy moves.

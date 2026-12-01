@@ -219,7 +219,7 @@
         }
         main.radarr-main {
             padding: 20px 24px 36px;
-            max-width: 1360px;
+            max-width: none;
             width: 100%;
         }
         .page-heading {
@@ -485,6 +485,39 @@
         }
         dialog.app-dialog.modal-lg { max-width: 1140px; }
         dialog.app-dialog.modal-xl { max-width: 1280px; width: calc(100% - 28px); }
+        dialog.app-dialog.modal-full {
+            max-width: none;
+            width: calc(100vw - 24px);
+            height: calc(100vh - 24px);
+            max-height: calc(100vh - 24px);
+        }
+        dialog.app-dialog.modal-full[open] {
+            display: flex;
+            flex-direction: column;
+        }
+        dialog.app-dialog.modal-full .library-full-grid {
+            flex: 1;
+            min-height: 0;
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 16px;
+        }
+        @media (max-width: 900px) {
+            dialog.app-dialog.modal-full .library-full-grid {
+                grid-template-columns: 1fr;
+            }
+        }
+        dialog.app-dialog.modal-full .library-full-grid > section.card {
+            display: flex;
+            flex-direction: column;
+            min-height: 0;
+        }
+        dialog.app-dialog.modal-full .folder-list {
+            max-height: none;
+            flex: 1;
+            min-height: 160px;
+            overflow-y: auto;
+        }
         dialog.app-dialog.modal-sm { max-width: 520px; }
         dialog.app-dialog.modal-xl .folder-list { max-height: 460px; }
         dialog.app-dialog::backdrop {
@@ -697,7 +730,7 @@
             <span class="brand-logo" aria-hidden="true">R</span>
             <div>
                 <span class="brand-text">Radarr</span>
-                <span class="brand-sub">Companion v2.0</span>
+                <span class="brand-sub">Companion v2.0.1</span>
             </div>
         </div>
         <nav class="sidebar-nav" aria-label="Primary sections">
@@ -824,6 +857,28 @@
                 <div id="intakeContainer"></div>
             </section>
 
+            <!-- Empty / No-Video Movie Folders Prune Queue -->
+            <section id="emptyFoldersSection" style="display:none; margin-top:22px;" aria-label="Empty movie folders without video media">
+                <div class="results-bar">
+                    <div>
+                        <h2 style="margin:0; font-size:17px; color:var(--accent);">
+                            Movie Folders With No Video Media <span id="emptyFoldersCountBadge" class="badge badge-warn">0</span>
+                        </h2>
+                        <div style="font-size:12px; color:var(--muted);">
+                            Movie subfolders containing zero video files &bull; Leftover non-video files (<code>.nfo</code>, <code>.jpg</code>, <code>.srt</code>) are safely quarantined before removing the folder.
+                        </div>
+                    </div>
+                    <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center;">
+                        <label class="check-label" for="includeRadarrTrackedEmptyToggle" style="margin:0; font-size:12px; gap:6px;">
+                            <input type="checkbox" id="includeRadarrTrackedEmptyToggle">
+                            <span>Include Radarr-tracked folders in bulk prune</span>
+                        </label>
+                        <button type="button" id="pruneAllEmptyBtn" class="btn-amber">Prune All Orphaned Folders</button>
+                    </div>
+                </div>
+                <div id="emptyFoldersContainer"></div>
+            </section>
+
             <!-- Persistent On-Drive Activity Log (Hidden by default; toggle via sidebar) -->
             <section id="activityLogSection" class="card" style="display:none; margin-top: 22px;" aria-label="Activity log">
                 <h2>
@@ -862,7 +917,7 @@
                     <input type="url" id="radarrUrl" placeholder="http://127.0.0.1:7878" required>
                 </div>
 
-                <label class="field-label" for="radarrApiKey">Radarr API Key (DPAPI-encrypted in config.json)</label>
+                <label class="field-label" for="radarrApiKey">Radarr API Key (DPAPI-encrypted in radarr_companion.db)</label>
                 <div class="input-row">
                     <input type="password" id="radarrApiKey" autocomplete="off" placeholder="Enter API key (leave blank to keep saved)">
                     <button type="button" id="clearApiKeyBtn" class="btn-danger" style="display:none; white-space:nowrap;" title="Remove the DPAPI-encrypted Radarr API key from config.json">Clear Saved Key</button>
@@ -925,7 +980,7 @@
                         <input type="text" id="torrentClientUsername" autocomplete="off" placeholder="Optional username">
                     </div>
 
-                    <label class="field-label" for="torrentClientPassword">Password (DPAPI-encrypted in config.json)</label>
+                    <label class="field-label" for="torrentClientPassword">Password (DPAPI-encrypted in radarr_companion.db)</label>
                     <div class="input-row">
                         <input type="password" id="torrentClientPassword" autocomplete="off" placeholder="Optional password (leave blank to keep saved)">
                         <button type="button" class="btn-secondary btn-sm" id="testTorrentBtn" style="white-space:nowrap;">Test Torrent</button>
@@ -944,16 +999,16 @@
 </dialog>
 
 <!-- 2. LIBRARY & DRIVES DIALOG -->
-<dialog id="libraryModal" class="app-dialog modal-xl" aria-labelledby="libraryModalTitle">
+<dialog id="libraryModal" class="app-dialog modal-full" aria-labelledby="libraryModalTitle">
     <div class="modal-header">
-        <h3 id="libraryModalTitle">Library &amp; Download Drives</h3>
+        <h3 id="libraryModalTitle">Library &amp; Download / Intake Drives</h3>
         <div style="display:flex; gap:8px; align-items:center;">
             <button type="button" class="btn-green btn-sm" id="syncRadarrBtn">Sync Root Folders from Radarr</button>
             <button type="button" class="btn-secondary btn-sm" data-close-dialog="libraryModal">Close</button>
         </div>
     </div>
     <output id="librarySyncStatus" class="status-output" style="display:block; margin-bottom:12px;" aria-live="polite"></output>
-    <div class="grid-2">
+    <div class="library-full-grid">
         <section class="card" style="background:var(--bg);" aria-label="Established library folders">
             <h2>Established Library Folders <span class="badge badge-drive">Destinations</span></h2>
             <div class="input-row">
@@ -1421,16 +1476,28 @@
 </dialog>
 
 <!-- 9. JOB QUEUE & ACTIVITY HISTORY DIALOG -->
-<dialog id="jobQueueModal" class="app-dialog" aria-labelledby="jobQueueTitle">
-    <div class="modal-header">
+<dialog id="jobQueueModal" class="app-dialog modal-lg" aria-labelledby="jobQueueTitle">
+    <div class="modal-header" style="flex-wrap:wrap; gap:10px;">
         <h3 id="jobQueueTitle">Job Queue &amp; Recent Activities</h3>
-        <div style="display:flex; gap:8px; align-items:center;">
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <label class="check-label" for="autoClearJobsToggle" style="margin:0; font-size:12px; gap:6px;">
+                <input type="checkbox" id="autoClearJobsToggle">
+                <span>Auto-clear completed</span>
+            </label>
+            <button type="button" class="btn-secondary btn-sm" id="jobQueueSortBtn" title="Switch Job Queue order between Newest First and Oldest First">Newest First &#x2193;</button>
             <button type="button" class="btn-secondary btn-sm" id="refreshJobQueueBtn">Refresh</button>
             <button type="button" class="btn-secondary btn-sm" id="clearJobHistoryBtn">Clear Completed</button>
             <button type="button" class="btn-secondary btn-sm" data-close-dialog="jobQueueModal">Close</button>
         </div>
     </div>
     <output id="jobQueueStatus" class="status-output" style="display:block; margin-bottom:10px;" aria-live="polite"></output>
+    <section id="retryScheduleSection" class="card" style="background:var(--bg); margin-bottom:14px; display:none;" aria-label="Locked movie retry schedule">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px; border-bottom:1px solid var(--border); padding-bottom:6px;">
+            <strong style="font-size:13px; color:var(--accent);">Locked Movie Retry Schedule <span id="retryScheduleCountBadge" class="badge badge-warn">0</span></strong>
+            <button type="button" class="btn-secondary btn-sm" id="retryAllScheduledBtn">Check &amp; Retry All Now</button>
+        </div>
+        <ul id="retryScheduleList" class="folder-list" style="max-height:220px;"></ul>
+    </section>
     <ul id="jobQueueList" class="folder-list" style="max-height:440px;"></ul>
 </dialog>
 
@@ -1443,7 +1510,7 @@
     <p style="font-size:14px;">
         <strong>Privacy &amp; Exposure Minimisation:</strong> This application runs 100% locally on your machine
         (<code>127.0.0.1:8085</code>) with zero external CDNs, zero background tracking, and zero external data uploads.
-        Your Radarr API key is encrypted at rest using Windows DPAPI in <code>config.json</code> and transmitted solely to your local Radarr instance.
+        Your Radarr API key is encrypted at rest using Windows DPAPI in <code>radarr_companion.db</code> and transmitted solely to your local Radarr instance.
     </p>
     <p style="font-size:14px;">
         <strong>AI Assistance Notice:</strong> This application was written and developed with the assistance of
@@ -1473,6 +1540,8 @@
     let lastIntakeItems = [];
     let intakeStates = []; // "pending" | "skipped" | "done" | "failed"
     let bulkIntakeRunning = false;
+    let lastEmptyFolders = [];
+    let emptyFolderStates = []; // "pending" | "skipped" | "done" | "failed"
     let maintPollTimer = null;
     let collectionsOverview = null;
     let selectedCustomTmdbs = new Set();
@@ -1537,6 +1606,10 @@
         await fetchJobStatusNow();
     }
     let lastJobHistoryCache = [];
+    let lastRetryScheduleCache = [];
+    let jobQueueSortOrder = "newest"; // "newest" | "oldest"
+    let autoClearCompletedJobs = false;
+    const pendingImportMoves = new Map(); // normPath -> { timerId, tickId, remaining, path }
 
     function sortPathsByDriveAndPath(paths) {
         return [...paths].sort((a, b) => {
@@ -1595,6 +1668,21 @@
             }
         }
 
+        // Sync Job Queue settings & retry schedule from server
+        if (typeof state.auto_clear_completed_jobs === "boolean") {
+            autoClearCompletedJobs = state.auto_clear_completed_jobs;
+            const autoCb = document.getElementById("autoClearJobsToggle");
+            if (autoCb) autoCb.checked = autoClearCompletedJobs;
+        }
+        if (state.job_queue_sort === "newest" || state.job_queue_sort === "oldest") {
+            jobQueueSortOrder = state.job_queue_sort;
+            updateJobSortButtonLabel();
+        }
+        if (Array.isArray(state.retry_schedule)) {
+            lastRetryScheduleCache = state.retry_schedule;
+            renderRetryScheduleList(state.retry_schedule);
+        }
+
         // Update Job Queue sidebar count & dialog list if history is present
         if (Array.isArray(state.history)) {
             lastJobHistoryCache = state.history;
@@ -1602,12 +1690,15 @@
             if (qBadge) {
                 const runningCount = state.history.filter(j => j.state === "running").length;
                 const queuedCount = actionQueue.length;
+                const retryCount = lastRetryScheduleCache.filter(r => r.status === "waiting" || r.status === "retrying").length;
                 if (runningCount > 0 && queuedCount > 0) {
                     qBadge.innerText = `${runningCount} active + ${queuedCount} queued`;
                 } else if (runningCount > 0) {
                     qBadge.innerText = `${runningCount} active`;
                 } else if (queuedCount > 0) {
                     qBadge.innerText = `${queuedCount} queued`;
+                } else if (retryCount > 0) {
+                    qBadge.innerText = `${retryCount} retry`;
                 } else {
                     qBadge.innerText = state.history.length;
                 }
@@ -1616,21 +1707,146 @@
         }
     }
 
+    function updateJobSortButtonLabel() {
+        const sortBtn = document.getElementById("jobQueueSortBtn");
+        if (!sortBtn) return;
+        sortBtn.innerHTML = jobQueueSortOrder === "oldest" ? "Oldest First &#x2191;" : "Newest First &#x2193;";
+    }
+
+    async function toggleJobQueueSort() {
+        jobQueueSortOrder = jobQueueSortOrder === "newest" ? "oldest" : "newest";
+        updateJobSortButtonLabel();
+        renderJobQueueList(lastJobHistoryCache);
+        try {
+            await fetch("/api/jobs/settings", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ job_queue_sort: jobQueueSortOrder })
+            });
+        } catch (_) {}
+    }
+
+    async function toggleAutoClearJobs() {
+        const cb = document.getElementById("autoClearJobsToggle");
+        autoClearCompletedJobs = Boolean(cb && cb.checked);
+        try {
+            await fetch("/api/jobs/settings", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ auto_clear_completed_jobs: autoClearCompletedJobs })
+            });
+            await fetchJobStatusNow();
+        } catch (_) {}
+    }
+
+    function renderRetryScheduleList(items) {
+        const sec = document.getElementById("retryScheduleSection");
+        const ul = document.getElementById("retryScheduleList");
+        const badge = document.getElementById("retryScheduleCountBadge");
+        if (!sec || !ul) return;
+        const list = items || [];
+        if (list.length === 0) {
+            sec.style.display = "none";
+            ul.innerHTML = "";
+            return;
+        }
+        sec.style.display = "block";
+        if (badge) badge.innerText = list.length;
+        ul.innerHTML = list.map(it => {
+            const cls = it.status === "retrying"
+                ? "badge-drive"
+                : (it.status === "failed" ? "badge-offline" : "badge-warn");
+            const typeLabel = it.action_type === "intake_import" ? "Intake Import" : "Duplicate Swap";
+            const nextTxt = it.next_retry_at ? ` &bull; Next check: ${escapeHtml(it.next_retry_at)}` : "";
+            return `
+                <li class="folder-item" style="flex-direction:column; align-items:stretch; gap:4px; border-left:3px solid var(--accent);">
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                        <div>
+                            <span class="badge ${cls}">${escapeHtml(it.status)}</span>
+                            <span class="badge badge-drive">${typeLabel}</span>
+                            <strong style="margin-left:6px;">${escapeHtml(it.title)}</strong>
+                        </div>
+                        <div style="display:flex; gap:6px; align-items:center;">
+                            <button type="button" class="btn-secondary btn-sm" data-retry-now-id="${escapeHtml(it.id)}">Retry Now</button>
+                            <button type="button" class="btn-danger" data-cancel-retry-id="${escapeHtml(it.id)}">Cancel</button>
+                        </div>
+                    </div>
+                    <div style="font-size:12px; color:var(--muted);">
+                        ${escapeHtml(it.reason || "Waiting for lock to clear")} &bull; Attempts: ${it.attempts || 0}${nextTxt}
+                    </div>
+                </li>
+            `;
+        }).join("");
+    }
+
+    async function triggerRetryScheduledNow(retryId = "") {
+        const qStatus = document.getElementById("jobQueueStatus");
+        if (qStatus) qStatus.innerText = "Checking locked movies and retrying unlocked items...";
+        try {
+            await fetch("/api/retry_schedule/retry_now", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ id: retryId || "" })
+            });
+            setTimeout(fetchJobStatusNow, 900);
+        } catch (_) {}
+    }
+
+    async function cancelRetryScheduledItem(retryId) {
+        try {
+            await fetch("/api/retry_schedule/cancel", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ id: retryId })
+            });
+            await fetchJobStatusNow();
+        } catch (_) {}
+    }
+
+    async function scheduleLockedRetry(actionType, title, sourcePath, payload, reason) {
+        try {
+            const res = await fetch("/api/retry_schedule/add", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    action_type: actionType,
+                    title,
+                    source_path: sourcePath,
+                    payload,
+                    reason
+                })
+            });
+            const data = await res.json();
+            if (Array.isArray(data.items)) {
+                lastRetryScheduleCache = data.items;
+                renderRetryScheduleList(data.items);
+            }
+            fetchJobStatusNow();
+            refreshLogs();
+            return data;
+        } catch (err) {
+            return { ok: false, message: `Retry schedule error: ${err.message}` };
+        }
+    }
+
     function renderJobQueueList(history) {
         const ul = document.getElementById("jobQueueList");
         const qStatus = document.getElementById("jobQueueStatus");
         if (!ul) return;
         const items = history || [];
+        const orderedItems = jobQueueSortOrder === "oldest" ? [...items].reverse() : items;
         const running = items.filter(j => j.state === "running").length;
         const queuedCount = actionQueue.length;
+        const retryCount = lastRetryScheduleCache.filter(r => r.status === "waiting" || r.status === "retrying").length;
         if (qStatus) {
-            if (running > 0 || queuedCount > 0) {
-                qStatus.innerText = `${running} running | ${queuedCount} queued | ${items.length} total recorded.`;
+            const orderLabel = jobQueueSortOrder === "oldest" ? "Oldest first" : "Newest first";
+            if (running > 0 || queuedCount > 0 || retryCount > 0) {
+                qStatus.innerText = `${running} running | ${queuedCount} queued | ${retryCount} retry scheduled | ${items.length} recorded (${orderLabel}).`;
             } else {
-                qStatus.innerText = `${items.length} recent job(s) recorded (all idle).`;
+                qStatus.innerText = `${items.length} recent job(s) recorded (all idle | ${orderLabel}).`;
             }
         }
-        if (items.length === 0 && queuedCount === 0) {
+        if (orderedItems.length === 0 && queuedCount === 0) {
             ul.innerHTML = `<li style="color:var(--muted); font-size:13px;">No activities recorded in this session yet.</li>`;
             return;
         }
@@ -1645,7 +1861,7 @@
                 </div>
             </li>
         `).join("");
-        const historyHtml = items.map(j => {
+        const historyHtml = orderedItems.map(j => {
             const cls = j.state === "running"
                 ? "badge-warn"
                 : (j.state === "completed" ? "badge-online" : (j.state === "failed" ? "badge-offline" : "badge-warn"));
@@ -1666,7 +1882,7 @@
                 </li>
             `;
         }).join("");
-        ul.innerHTML = queuedHtml + historyHtml;
+        ul.innerHTML = jobQueueSortOrder === "oldest" ? (historyHtml + queuedHtml) : (queuedHtml + historyHtml);
     }
 
     async function fetchJobStatusNow() {
@@ -1852,6 +2068,9 @@
         appConfig.library_folders = data.library_folders || [];
         appConfig.download_folders = data.download_folders || [];
         appConfig.staging_folder = data.staging_folder || "";
+        appConfig.collections_root_parent = data.collections_root_parent || "";
+        const presetCollInput = document.getElementById("collectionsPresetParentInput");
+        if (presetCollInput) presetCollInput.value = appConfig.collections_root_parent;
         appConfig.radarr_url = data.radarr_url || "http://127.0.0.1:7878";
         appConfig.quarantine_mode = data.quarantine_mode || "recycle_bin";
         appConfig.auto_rename_promoted = data.auto_rename_promoted !== false;
@@ -1944,7 +2163,7 @@
     function finishPathBrowser(chosenPath) {
         const resolver = pathBrowserState.resolve;
         pathBrowserState.resolve = null;
-        closeModal("pathBrowserModal");
+        closeDialog("pathBrowserModal");
         if (resolver) resolver(chosenPath || "");
     }
 
@@ -1961,15 +2180,19 @@
         statusEl.style.color = "var(--muted)";
         statusEl.innerText = "Loading...";
         try {
+            const ctrl = new AbortController();
+            const timeoutId = setTimeout(() => ctrl.abort(), 10000);
             const res = await fetch("/api/browse_dir", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
+                signal: ctrl.signal,
                 body: JSON.stringify({
                     path: targetPath || "",
                     mode: pathBrowserState.mode,
                     file_ext: pathBrowserState.mode === "contig" ? ".exe" : ""
                 })
             });
+            clearTimeout(timeoutId);
             const data = await res.json();
             pathBrowserState.currentPath = data.current_path || "";
             pathBrowserState.parentPath = data.parent_path || "";
@@ -2083,7 +2306,7 @@
             };
             document.getElementById("pathBrowserTitle").innerText = title || (mode === "contig" ? "Select Sysinternals contig64.exe" : "Browse Folder");
             document.getElementById("pathBrowserNewFolderInput").value = "";
-            openModal("pathBrowserModal");
+            openDialog("pathBrowserModal");
             loadPathBrowserDir(startPath);
         });
     }
@@ -2199,6 +2422,90 @@
         }
     }
 
+    async function executeMoveLibraryFolderToIntake(folderPath) {
+        const libStatusEl = document.getElementById("librarySyncStatus");
+        if (libStatusEl) {
+            libStatusEl.style.color = "var(--accent)";
+            libStatusEl.innerText = `Moving ${folderPath} to Download / Intake Folders...`;
+        }
+        try {
+            const res = await fetch("/api/folder/move_to_intake", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ path: folderPath })
+            });
+            const data = await res.json();
+            if (data.ok) {
+                if (Array.isArray(data.library_folders)) appConfig.library_folders = data.library_folders;
+                if (Array.isArray(data.download_folders)) appConfig.download_folders = data.download_folders;
+            }
+            if (libStatusEl) {
+                libStatusEl.style.color = data.ok ? "var(--green)" : "var(--red)";
+                libStatusEl.innerText = data.message || "Moved folder to Intake.";
+            }
+            if (data.folder_status) {
+                renderFolderLists(data.folder_status);
+                renderOfflineStatusAndDrivePies(data.folder_status, false);
+            }
+        } catch (err) {
+            if (libStatusEl) {
+                libStatusEl.style.color = "var(--red)";
+                libStatusEl.innerText = `Error moving folder: ${err.message}`;
+            }
+        } finally {
+            refreshLogs();
+        }
+    }
+
+    function startOrCancelImportFolderMove(folderPath, btnEl) {
+        const key = String(folderPath || "").trim().toLowerCase();
+        if (!key) return;
+        const libStatusEl = document.getElementById("librarySyncStatus");
+
+        if (pendingImportMoves.has(key)) {
+            const existing = pendingImportMoves.get(key);
+            clearTimeout(existing.timerId);
+            clearInterval(existing.tickId);
+            pendingImportMoves.delete(key);
+            if (btnEl) {
+                btnEl.className = "badge-btn badge-drive";
+                btnEl.innerHTML = "Import Folder &rarr;";
+            }
+            if (libStatusEl) {
+                libStatusEl.style.color = "var(--muted)";
+                libStatusEl.innerText = `Cancelled moving ${folderPath} to Intake.`;
+            }
+            return;
+        }
+
+        const entry = { remaining: 5, path: folderPath, timerId: null, tickId: null };
+        const updateBtnLabel = () => {
+            const activeBtn = document.querySelector(`[data-mark-import-path="${CSS.escape(folderPath)}"]`) || btnEl;
+            if (activeBtn) {
+                activeBtn.className = "badge-btn badge-warn";
+                activeBtn.innerText = `Moving in ${entry.remaining}s... (Cancel)`;
+            }
+        };
+        updateBtnLabel();
+        if (libStatusEl) {
+            libStatusEl.style.color = "var(--accent)";
+            libStatusEl.innerText = `Marked "${folderPath}" as Import Folder — moving to Intake side in 5 seconds (click again to cancel)...`;
+        }
+
+        entry.tickId = setInterval(() => {
+            entry.remaining = Math.max(1, entry.remaining - 1);
+            updateBtnLabel();
+        }, 1000);
+
+        entry.timerId = setTimeout(() => {
+            clearInterval(entry.tickId);
+            pendingImportMoves.delete(key);
+            executeMoveLibraryFolderToIntake(folderPath);
+        }, 5000);
+
+        pendingImportMoves.set(key, entry);
+    }
+
     function renderFolderLists(statusData) {
         const map = { library_folders: "libraryList", download_folders: "downloadList" };
         for (const [key, elemId] of Object.entries(map)) {
@@ -2226,6 +2533,13 @@
                 const ignoreToggleBtn = item.ignored
                     ? `<button type="button" class="badge-btn badge-warn" data-toggle-ignore-path="${escapeHtml(item.path)}" data-toggle-ignore-val="0" title="Click to re-enable this folder for scanning &amp; triage">Ignored &#x21C4; Enable</button>`
                     : `<button type="button" class="badge-btn badge-online" data-toggle-ignore-path="${escapeHtml(item.path)}" data-toggle-ignore-val="1" title="Click to ignore this folder (e.g. Waiting For / Missing / Unreleased)">Active &#x21C4; Ignore</button>`;
+                const normKey = String(item.path || "").trim().toLowerCase();
+                const pendingMove = pendingImportMoves.get(normKey);
+                const importMoveBtn = key === "library_folders"
+                    ? (pendingMove
+                        ? `<button type="button" class="badge-btn badge-warn" data-mark-import-path="${escapeHtml(item.path)}" title="Click to cancel moving this folder to Download / Intake Folders">Moving in ${pendingMove.remaining}s... (Cancel)</button>`
+                        : `<button type="button" class="badge-btn badge-drive" data-mark-import-path="${escapeHtml(item.path)}" title="Mark as Import Folder — automatically moves to Download / Intake Folders after 5 seconds">Import Folder &rarr;</button>`)
+                    : "";
                 return `
                     <li class="folder-item" style="${item.ignored ? 'opacity:0.65;' : ''}">
                         <div style="min-width:0; flex:1;">
@@ -2234,8 +2548,9 @@
                             <span style="margin-left:6px; font-family:Consolas, monospace; word-break:break-all;">${escapeHtml(item.path)}</span>
                             ${item.free_gb !== null ? `<span style="color:var(--muted); margin-left:6px;">(${item.free_gb} GB free)</span>` : ''}
                         </div>
-                        <div style="display:flex; gap:6px; align-items:center; flex-shrink:0;">
+                        <div style="display:flex; gap:6px; align-items:center; flex-shrink:0; flex-wrap:wrap;">
                             ${ignoreToggleBtn}
+                            ${importMoveBtn}
                             ${extraBtns}
                             <button type="button" class="btn-danger" data-remove-list="${key}" data-remove-index="${idx}">Remove</button>
                         </div>
@@ -2762,6 +3077,8 @@
             groupStates = lastScanGroups.map(() => "pending");
             lastIntakeItems = report.intake_candidates || [];
             intakeStates = lastIntakeItems.map(() => "pending");
+            lastEmptyFolders = report.empty_movie_folders || [];
+            emptyFolderStates = lastEmptyFolders.map(() => "pending");
 
             if (report.default_staging_folder) {
                 populateStagingRootSelect(report.default_staging_folder);
@@ -2773,7 +3090,7 @@
                 document.getElementById("namingFormatDisplay").innerText = report.naming_format;
             }
 
-            let summaryHtml = `Scanned <strong>${report.scanned_files}</strong> movie file(s) &bull; Found <strong>${lastScanGroups.length}</strong> duplicate group(s) &bull; <strong>${lastIntakeItems.length}</strong> stranded intake movie(s).`;
+            let summaryHtml = `Scanned <strong>${report.scanned_files}</strong> movie file(s) &bull; Found <strong>${lastScanGroups.length}</strong> duplicate group(s) &bull; <strong>${lastIntakeItems.length}</strong> stranded intake movie(s) &bull; <strong>${lastEmptyFolders.length}</strong> no-video folder(s).`;
             if (report.radarr_connected) {
                 summaryHtml += ` &bull; <span class="badge badge-online">Radarr TMDB Matched (${report.radarr_movies_indexed} movies)</span>`;
             } else {
@@ -2786,6 +3103,7 @@
 
             renderDuplicates();
             renderIntakeQueue();
+            renderEmptyFoldersQueue();
         } catch (err) {
             summary.innerHTML = `<span style="color:var(--red);">Scan failed: ${escapeHtml(err.message)}</span>`;
         } finally {
@@ -2808,11 +3126,13 @@
             return;
         }
         bulkWrap.style.display = "flex";
-        const actionableCount = lastScanGroups.filter((g, i) => groupStates[i] === "pending" && !isGroupLocked(g)).length;
-        btn.disabled = bulkRunning || actionableCount === 0;
+        const actionable = lastScanGroups.filter((g, i) => groupStates[i] === "pending");
+        const lockedCount = actionable.filter(g => isGroupLocked(g)).length;
+        btn.disabled = bulkRunning || actionable.length === 0;
+        const lockNote = lockedCount > 0 ? ` • ${lockedCount} locked -> retry` : "";
         btn.innerText = bulkRunning
             ? "Executing Safe Swaps..."
-            : `Approve All Safe Swaps (${actionableCount})`;
+            : `Approve All Safe Swaps (${actionable.length}${lockNote})`;
     }
 
     function renderDuplicates() {
@@ -2919,8 +3239,8 @@
                         <div id="status-msg-${idx}" style="color:var(--muted);">${actionExplain}</div>
                         <div style="display:flex; gap:8px;">
                             <button type="button" class="btn-secondary btn-sm" id="skip-btn-${idx}" data-skip-group="${idx}">Skip</button>
-                            <button type="button" class="btn-green" id="exec-btn-${idx}" data-exec-group="${idx}" ${anyLocked ? 'disabled title="One or more files are locked by another process"' : ''}>
-                                ${anyLocked ? 'File Locked' : 'Approve Safe Swap & Quarantine'}
+                            <button type="button" class="${anyLocked ? 'btn-amber' : 'btn-green'}" id="exec-btn-${idx}" data-exec-group="${idx}" title="${anyLocked ? 'File is currently locked — clicking will add it to the automatic retry schedule until unlocked' : 'Approve Safe Swap & Quarantine'}">
+                                ${anyLocked ? 'Approve &amp; Schedule Retry' : 'Approve Safe Swap &amp; Quarantine'}
                             </button>
                         </div>
                     </div>
@@ -2970,6 +3290,38 @@
             proposed_filename: g.proposed_filename
         };
 
+        if (isGroupLocked(g)) {
+            const sched = await scheduleLockedRetry(
+                "duplicate_swap",
+                g.title,
+                g.winner.path,
+                payload,
+                "File locked during scan — scheduled for automatic retry until unlocked"
+            );
+            if (sched.ok) {
+                groupStates[index] = "scheduled";
+                if (msg) {
+                    msg.style.color = "var(--accent)";
+                    msg.innerText = sched.message || "Scheduled for automatic retry until unlocked.";
+                }
+                if (btn) btn.innerText = "Retry Scheduled";
+                if (card) card.style.borderColor = "var(--accent)";
+            } else {
+                groupStates[index] = "failed";
+                if (msg) {
+                    msg.style.color = "var(--red)";
+                    msg.innerText = sched.message || "Could not schedule retry.";
+                }
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerText = "Approve & Schedule Retry";
+                }
+                if (skipBtn) skipBtn.disabled = false;
+            }
+            updateBulkButtonState();
+            return;
+        }
+
         try {
             startJobStatusPolling();
             const res = await fetch("/api/execute", {
@@ -2986,6 +3338,19 @@
                 }
                 if (btn) btn.innerText = "Completed";
                 if (card) card.style.borderColor = "var(--green)";
+            } else if (data.locked) {
+                const sched = await scheduleLockedRetry("duplicate_swap", g.title, g.winner.path, payload, data.message);
+                groupStates[index] = sched.ok ? "scheduled" : "failed";
+                if (msg) {
+                    msg.style.color = sched.ok ? "var(--accent)" : "var(--red)";
+                    msg.innerText = sched.ok ? `Locked: ${sched.message}` : data.message;
+                }
+                if (btn) {
+                    btn.disabled = sched.ok;
+                    btn.innerText = sched.ok ? "Retry Scheduled" : "Retry Safe Swap";
+                }
+                if (card && sched.ok) card.style.borderColor = "var(--accent)";
+                if (!sched.ok && skipBtn) skipBtn.disabled = false;
             } else {
                 groupStates[index] = "failed";
                 if (msg) {
@@ -3019,7 +3384,7 @@
     async function approveAllSafe() {
         const todo = lastScanGroups
             .map((g, i) => ({ g, i }))
-            .filter(({ g, i }) => groupStates[i] === "pending" && !isGroupLocked(g));
+            .filter(({ i }) => groupStates[i] === "pending");
         if (todo.length === 0) return;
 
         todo.forEach(({ g, i }) => {
@@ -3030,7 +3395,7 @@
             if (skipBtn) skipBtn.disabled = true;
             if (msg) {
                 msg.style.color = "var(--accent)";
-                msg.innerText = "Queued for safe swap...";
+                msg.innerText = isGroupLocked(g) ? "Queueing for automatic retry schedule..." : "Queued for safe swap...";
             }
             enqueueAction(`Duplicate Swap: ${g.title}`, btn, () => executeGroup(i));
         });
@@ -3042,11 +3407,13 @@
         const btn = document.getElementById("approveAllIntakeBtn");
         if (!btn) return;
         const stagingVal = document.getElementById("stagingRootSelect").value;
-        const actionable = lastIntakeItems.filter((item, i) => intakeStates[i] === "pending" && !item.source.locked).length;
-        btn.disabled = bulkIntakeRunning || actionable === 0 || (!stagingVal && lastIntakeItems.every(it => it.dest_source !== "Radarr DB Folder"));
+        const actionable = lastIntakeItems.filter((item, i) => intakeStates[i] === "pending");
+        const lockedCount = actionable.filter(it => it.source.locked || it.source.seeding).length;
+        btn.disabled = bulkIntakeRunning || actionable.length === 0 || (!stagingVal && lastIntakeItems.every(it => it.dest_source !== "Radarr DB Folder"));
+        const lockNote = lockedCount > 0 ? ` • ${lockedCount} locked -> retry` : "";
         btn.innerText = bulkIntakeRunning
             ? "Importing Movies..."
-            : `Approve All Safe Imports (${actionable})`;
+            : `Approve All Safe Imports (${actionable.length}${lockNote})`;
     }
 
     function renderIntakeQueue() {
@@ -3092,10 +3459,28 @@
                 ? `<span class="badge badge-online">+${item.subtitle_count} Subtitle(s)</span>`
                 : "";
             const state = intakeStates[idx];
-            const lockedOrDone = s.locked || state === "done" || state === "skipped";
+            const isFinishedOrSkipped = state === "done" || state === "skipped" || state === "scheduled";
+            const isLockedOrSeeding = Boolean(s.locked || s.seeding);
+            const execBtnClass = isLockedOrSeeding ? "btn-amber" : "btn-green";
+            const execBtnLabel = state === "done"
+                ? "Imported"
+                : (state === "scheduled"
+                    ? "Retry Scheduled"
+                    : (s.seeding
+                        ? "Approve & Schedule Retry (Seeding)"
+                        : (s.locked ? "Approve & Schedule Retry (Locked)" : "Import to Staging")));
+            const statusHint = state === "done"
+                ? '<span style="color:var(--green);">Imported successfully.</span>'
+                : (state === "skipped"
+                    ? '<span style="color:var(--amber);">Skipped by user.</span>'
+                    : (state === "scheduled"
+                        ? '<span style="color:var(--accent);">Scheduled for automatic retry until unlocked / seeding finishes.</span>'
+                        : (isLockedOrSeeding
+                            ? '<span style="color:var(--accent);">Currently locked/seeding — approving adds it to the automatic retry schedule until the move is possible.</span>'
+                            : 'Moves video + matching subtitles, quarantines torrent clutter &amp; triggers Radarr rescan.')));
 
             return `
-                <article class="dup-card" id="intake-card-${idx}" style="${state === 'skipped' ? 'opacity:0.45;' : (state === 'done' ? 'border-color:var(--green);' : '')}">
+                <article class="dup-card" id="intake-card-${idx}" style="${state === 'skipped' ? 'opacity:0.45;' : (state === 'done' ? 'border-color:var(--green);' : (state === 'scheduled' ? 'border-color:var(--accent);' : ''))}">
                     <div class="dup-header">
                         <h3 class="dup-title">${escapeHtml(item.title)}</h3>
                         <div style="display:flex; flex-wrap:wrap; gap:6px;">
@@ -3125,12 +3510,12 @@
 
                     <div class="action-bar">
                         <div id="intake-status-${idx}" style="color:var(--muted);">
-                            ${state === "done" ? '<span style="color:var(--green);">Imported successfully.</span>' : (state === "skipped" ? '<span style="color:var(--amber);">Skipped by user.</span>' : 'Moves video + matching subtitles, quarantines torrent clutter &amp; triggers Radarr rescan.')}
+                            ${statusHint}
                         </div>
                         <div style="display:flex; gap:8px;">
-                            <button type="button" class="btn-secondary btn-sm" id="intake-skip-${idx}" data-skip-intake="${idx}" ${lockedOrDone ? "disabled" : ""}>Skip</button>
-                            <button type="button" class="btn-green" id="intake-exec-${idx}" data-exec-intake="${idx}" ${lockedOrDone ? "disabled" : ""}>
-                                ${s.seeding ? "Seeding (Waiting)" : (s.locked ? "File Locked" : (state === "done" ? "Imported" : "Import to Staging"))}
+                            <button type="button" class="btn-secondary btn-sm" id="intake-skip-${idx}" data-skip-intake="${idx}" ${isFinishedOrSkipped ? "disabled" : ""}>Skip</button>
+                            <button type="button" class="${execBtnClass}" id="intake-exec-${idx}" data-exec-intake="${idx}" ${isFinishedOrSkipped ? "disabled" : ""}>
+                                ${execBtnLabel}
                             </button>
                         </div>
                     </div>
@@ -3182,6 +3567,35 @@
             proposed_filename: item.proposed_filename
         };
 
+        if (item.source && (item.source.locked || item.source.seeding)) {
+            const lockReason = item.source.seeding_info
+                ? `Seeding: ${item.source.seeding_info}`
+                : "File locked during scan — scheduled for automatic retry until unlocked";
+            const sched = await scheduleLockedRetry("intake_import", item.title, item.source.path, payload, lockReason);
+            if (sched.ok) {
+                intakeStates[index] = "scheduled";
+                if (msg) {
+                    msg.style.color = "var(--accent)";
+                    msg.innerText = sched.message || "Scheduled for automatic retry until unlocked.";
+                }
+                if (btn) btn.innerText = "Retry Scheduled";
+                if (card) card.style.borderColor = "var(--accent)";
+            } else {
+                intakeStates[index] = "failed";
+                if (msg) {
+                    msg.style.color = "var(--red)";
+                    msg.innerText = sched.message || "Could not schedule retry.";
+                }
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerText = "Approve & Schedule Retry";
+                }
+                if (skipBtn) skipBtn.disabled = false;
+            }
+            updateBulkIntakeButtonState();
+            return;
+        }
+
         try {
             startJobStatusPolling();
             const res = await fetch("/api/intake/import", {
@@ -3198,6 +3612,19 @@
                 }
                 if (btn) btn.innerText = "Imported";
                 if (card) card.style.borderColor = "var(--green)";
+            } else if (data.locked) {
+                const sched = await scheduleLockedRetry("intake_import", item.title, item.source.path, payload, data.message);
+                intakeStates[index] = sched.ok ? "scheduled" : "failed";
+                if (msg) {
+                    msg.style.color = sched.ok ? "var(--accent)" : "var(--red)";
+                    msg.innerText = sched.ok ? `Locked: ${sched.message}` : data.message;
+                }
+                if (btn) {
+                    btn.disabled = sched.ok;
+                    btn.innerText = sched.ok ? "Retry Scheduled" : "Retry Import";
+                }
+                if (card && sched.ok) card.style.borderColor = "var(--accent)";
+                if (!sched.ok && skipBtn) skipBtn.disabled = false;
             } else {
                 intakeStates[index] = "failed";
                 if (msg) {
@@ -3231,7 +3658,7 @@
     async function approveAllSafeImports() {
         const todo = lastIntakeItems
             .map((item, i) => ({ item, i }))
-            .filter(({ item, i }) => intakeStates[i] === "pending" && !item.source.locked);
+            .filter(({ i }) => intakeStates[i] === "pending");
         if (todo.length === 0) return;
 
         todo.forEach(({ item, i }) => {
@@ -3240,13 +3667,191 @@
             const skipBtn = document.getElementById(`intake-skip-${i}`);
             const msg = document.getElementById(`intake-status-${i}`);
             if (skipBtn) skipBtn.disabled = true;
+            const isLocked = Boolean(item.source && (item.source.locked || item.source.seeding));
             if (msg) {
                 msg.style.color = "var(--accent)";
-                msg.innerText = "Queued for staging import...";
+                msg.innerText = isLocked ? "Queueing for automatic retry schedule..." : "Queued for staging import...";
             }
             enqueueAction(`Intake Import: ${item.title}`, btn, () => executeIntakeImport(i));
         });
         updateBulkIntakeButtonState();
+    }
+
+    // --- EMPTY / NO-VIDEO MOVIE FOLDERS PRUNE QUEUE ---
+    function updatePruneAllEmptyButton() {
+        const btn = document.getElementById("pruneAllEmptyBtn");
+        const incCb = document.getElementById("includeRadarrTrackedEmptyToggle");
+        if (!btn) return;
+        const includeTracked = Boolean(incCb && incCb.checked);
+        const eligible = lastEmptyFolders.filter((it, i) =>
+            emptyFolderStates[i] === "pending" && (includeTracked || !it.radarr_tracked)
+        );
+        btn.disabled = eligible.length === 0;
+        btn.innerText = includeTracked
+            ? `Prune All Listed Folders (${eligible.length})`
+            : `Prune All Orphaned Folders (${eligible.length})`;
+    }
+
+    function renderEmptyFoldersQueue() {
+        const sec = document.getElementById("emptyFoldersSection");
+        const container = document.getElementById("emptyFoldersContainer");
+        const badge = document.getElementById("emptyFoldersCountBadge");
+        const searchEl = document.getElementById("globalSearchInput");
+        if (!sec || !container) return;
+
+        if (!lastEmptyFolders || lastEmptyFolders.length === 0) {
+            sec.style.display = "none";
+            container.innerHTML = "";
+            return;
+        }
+        sec.style.display = "block";
+        if (searchEl) searchEl.style.display = "inline-block";
+        if (badge) badge.innerText = lastEmptyFolders.length;
+        updatePruneAllEmptyButton();
+
+        const q = (searchEl ? searchEl.value : "").trim().toLowerCase();
+        const indexed = lastEmptyFolders
+            .map((item, idx) => ({ item, idx }))
+            .filter(({ item }) => {
+                if (!q) return true;
+                return `${item.name} ${item.path} ${item.drive} ${item.radarr_title || ""}`.toLowerCase().includes(q);
+            });
+
+        if (indexed.length === 0) {
+            container.innerHTML = `<div class="card" style="color:var(--muted);">No empty movie folders match "<strong>${escapeHtml(q)}</strong>".</div>`;
+            return;
+        }
+
+        container.innerHTML = indexed.map(({ item, idx }) => {
+            const st = emptyFolderStates[idx];
+            const isDoneOrSkipped = st === "done" || st === "skipped";
+            const leftoverTxt = item.leftover_count === 0
+                ? "Completely empty directory (0 files)"
+                : `${item.leftover_count} non-video file(s) (${item.leftover_size_mb} MB): ${(item.sample_files || []).map(f => escapeHtml(f)).join(", ")}${item.leftover_count > (item.sample_files || []).length ? "..." : ""}`;
+            const statusHtml = st === "done"
+                ? `<span style="color:var(--green);">Pruned safely.</span>`
+                : (st === "skipped"
+                    ? `<span style="color:var(--amber);">Skipped by user.</span>`
+                    : (item.radarr_tracked
+                        ? `<span style="color:var(--accent);">Tracked by Radarr (${escapeHtml(item.radarr_title || item.name)}) &mdash; verify it is not an upcoming/monitored movie before pruning.</span>`
+                        : `Safe to prune &mdash; zero video files inside.`));
+            return `
+                <article class="dup-card" id="empty-card-${idx}" style="${st === 'skipped' ? 'opacity:0.45;' : (st === 'done' ? 'border-color:var(--green);' : '')}">
+                    <div class="dup-header">
+                        <h3 class="dup-title">${escapeHtml(item.name)}</h3>
+                        <div style="display:flex; flex-wrap:wrap; gap:6px;">
+                            <span class="badge badge-drive">${escapeHtml(item.drive)}</span>
+                            <span class="badge badge-drive">${escapeHtml(item.role)}</span>
+                            ${item.radarr_tracked
+                                ? '<span class="badge badge-warn">RADARR TRACKED</span>'
+                                : '<span class="badge badge-online">ORPHANED (NO VIDEO)</span>'}
+                        </div>
+                    </div>
+                    <div style="font-size:12px; font-family:Consolas, monospace; word-break:break-all; margin-bottom:6px;">
+                        ${escapeHtml(item.path)}
+                    </div>
+                    <div style="font-size:12px; color:var(--muted); margin-bottom:8px;">
+                        ${leftoverTxt}
+                    </div>
+                    <div class="action-bar">
+                        <div id="empty-status-${idx}" style="color:var(--muted);">${statusHtml}</div>
+                        <div style="display:flex; gap:8px;">
+                            <button type="button" class="btn-secondary btn-sm" id="empty-skip-${idx}" data-skip-empty="${idx}" ${isDoneOrSkipped ? "disabled" : ""}>Skip</button>
+                            <button type="button" class="btn-danger" id="empty-prune-${idx}" data-prune-empty="${idx}" ${isDoneOrSkipped ? "disabled" : ""}>
+                                ${st === "done" ? "Pruned" : "Prune Folder"}
+                            </button>
+                        </div>
+                    </div>
+                </article>
+            `;
+        }).join("");
+    }
+
+    function skipEmptyFolder(index) {
+        emptyFolderStates[index] = "skipped";
+        const card = document.getElementById(`empty-card-${index}`);
+        if (card) card.style.opacity = "0.45";
+        const pBtn = document.getElementById(`empty-prune-${index}`);
+        const sBtn = document.getElementById(`empty-skip-${index}`);
+        const msg = document.getElementById(`empty-status-${index}`);
+        if (pBtn) pBtn.disabled = true;
+        if (sBtn) sBtn.disabled = true;
+        if (msg) msg.innerHTML = `<span style="color:var(--amber);">Skipped by user.</span>`;
+        updatePruneAllEmptyButton();
+    }
+
+    async function pruneEmptyFolderIndices(indices) {
+        const valid = (indices || []).filter(i => lastEmptyFolders[i] && emptyFolderStates[i] !== "done");
+        if (valid.length === 0) return;
+
+        const paths = valid.map(i => lastEmptyFolders[i].path);
+        valid.forEach(i => {
+            const pBtn = document.getElementById(`empty-prune-${i}`);
+            const sBtn = document.getElementById(`empty-skip-${i}`);
+            const msg = document.getElementById(`empty-status-${i}`);
+            if (pBtn) { pBtn.disabled = true; pBtn.innerText = "Pruning..."; }
+            if (sBtn) sBtn.disabled = true;
+            if (msg) { msg.style.color = "var(--accent)"; msg.innerText = "Quarantining leftover clutter and removing empty folder..."; }
+        });
+
+        try {
+            startJobStatusPolling();
+            const res = await fetch("/api/empty_folders/prune", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ paths })
+            });
+            const data = await res.json();
+            const prunedMap = new Map((data.pruned || []).map(x => [String(x.path).toLowerCase(), x.message]));
+            const skippedMap = new Map((data.skipped || []).map(x => [String(x.path).toLowerCase(), x.message]));
+
+            valid.forEach(i => {
+                const key = String(lastEmptyFolders[i].path).toLowerCase();
+                const pBtn = document.getElementById(`empty-prune-${i}`);
+                const sBtn = document.getElementById(`empty-skip-${i}`);
+                const msg = document.getElementById(`empty-status-${i}`);
+                const card = document.getElementById(`empty-card-${i}`);
+                if (prunedMap.has(key)) {
+                    emptyFolderStates[i] = "done";
+                    if (msg) { msg.style.color = "var(--green)"; msg.innerText = prunedMap.get(key); }
+                    if (pBtn) { pBtn.disabled = true; pBtn.innerText = "Pruned"; }
+                    if (card) card.style.borderColor = "var(--green)";
+                } else {
+                    emptyFolderStates[i] = "failed";
+                    const errTxt = skippedMap.get(key) || data.message || "Could not prune folder.";
+                    if (msg) { msg.style.color = "var(--red)"; msg.innerText = errTxt; }
+                    if (pBtn) { pBtn.disabled = false; pBtn.innerText = "Retry Prune"; }
+                    if (sBtn) sBtn.disabled = false;
+                }
+            });
+        } catch (err) {
+            valid.forEach(i => {
+                emptyFolderStates[i] = "failed";
+                const pBtn = document.getElementById(`empty-prune-${i}`);
+                const sBtn = document.getElementById(`empty-skip-${i}`);
+                const msg = document.getElementById(`empty-status-${i}`);
+                if (msg) { msg.style.color = "var(--red)"; msg.innerText = `Error: ${err.message}`; }
+                if (pBtn) { pBtn.disabled = false; pBtn.innerText = "Retry Prune"; }
+                if (sBtn) sBtn.disabled = false;
+            });
+        } finally {
+            stopJobStatusPolling();
+            updatePruneAllEmptyButton();
+            fetchJobStatusNow();
+            refreshLogs();
+        }
+    }
+
+    async function pruneAllEmptyFolders() {
+        const incCb = document.getElementById("includeRadarrTrackedEmptyToggle");
+        const includeTracked = Boolean(incCb && incCb.checked);
+        const indices = lastEmptyFolders
+            .map((it, i) => ({ it, i }))
+            .filter(({ it, i }) => emptyFolderStates[i] === "pending" && (includeTracked || !it.radarr_tracked))
+            .map(({ i }) => i);
+        if (indices.length === 0) return;
+        const btn = document.getElementById("pruneAllEmptyBtn");
+        enqueueAction(`Prune ${indices.length} Empty Movie Folder(s)`, btn, () => pruneEmptyFolderIndices(indices));
     }
 
     async function refreshLogs() {
@@ -3571,17 +4176,24 @@
             : [];
         const tagBadge = cTags.map(t => `<span class="badge badge-online">Tag: ${escapeHtml(t)}</span>`).join(" ");
         const moviesPreview = visibleMovies.map(m => {
-            const isOut = m.in_collection_root === false && !m.location_ignored;
-            const flag = isOut
-                ? `<span class="badge badge-offline" style="margin-right:4px;">OUTSIDE ROOT</span>`
-                : (m.location_ignored ? `<span class="badge badge-warn" style="margin-right:4px;">IGNORED</span>` : "");
+            const isOut = m.in_collection_root === false && !m.location_ignored && !m.zero_kb_skipped && !m.in_ignored_folder;
+            let flag = "";
+            if (m.zero_kb_skipped) {
+                flag = `<span class="badge badge-drive" style="margin-right:4px;" title="Skipped because Skip 0 KB Movies is enabled in Settings">0 KB — SKIPPED</span>`;
+            } else if (m.in_ignored_folder) {
+                flag = `<span class="badge badge-warn" style="margin-right:4px;" title="Located inside an ignored folder">IGNORED FOLDER</span>`;
+            } else if (isOut) {
+                flag = `<span class="badge badge-offline" style="margin-right:4px;">OUTSIDE ROOT</span>`;
+            } else if (m.location_ignored) {
+                flag = `<span class="badge badge-warn" style="margin-right:4px;">IGNORED</span>`;
+            }
             let ignoreBtn = "";
             if (isOut && m.ignore_key) {
                 ignoreBtn = ` <button type="button" class="btn-secondary btn-sm" style="padding:1px 7px; font-size:11px; margin-left:6px;" data-ignore-loc="${escapeHtml(m.ignore_key)}" data-ignore-val="1" data-ignore-title="${escapeHtml(m.title)}" title="Remember not to report this movie as being in the wrong folder">Ignore</button>`;
             } else if (m.location_ignored && m.ignore_key) {
                 ignoreBtn = ` <button type="button" class="btn-secondary btn-sm" style="padding:1px 7px; font-size:11px; margin-left:6px;" data-ignore-loc="${escapeHtml(m.ignore_key)}" data-ignore-val="0" data-ignore-title="${escapeHtml(m.title)}" title="Stop ignoring this movie's location">Restore</button>`;
             }
-            return `<div style="margin-bottom:4px;">&bull; ${flag}${escapeHtml(m.title)} (${escapeHtml(m.year)}) — <code>${escapeHtml(m.path || "No path")}</code> (${m.size_gb} GB)${ignoreBtn}</div>`;
+            return `<div style="margin-bottom:4px; ${m.zero_kb_skipped || m.in_ignored_folder ? 'opacity:0.65;' : ''}">&bull; ${flag}${escapeHtml(m.title)} (${escapeHtml(m.year)}) — <code>${escapeHtml(m.path || "No path")}</code> (${m.size_gb} GB)${ignoreBtn}</div>`;
         }).join("") || `<div>No matching movies currently in Radarr library.</div>`;
 
         const selectId = `coll-root-${type}-${idx}`;
@@ -3956,7 +4568,7 @@
         document.getElementById("confirmCreateAndMoveRootBtn").style.display = (mode === "card") ? "inline-block" : "none";
         document.getElementById("createCustomRootFeedback").innerText = "";
         updateCreateCustomRootPreview();
-        openModal("createCustomRootModal");
+        openDialog("createCustomRootModal");
     }
 
     function applyCreatedRootToCollectionsUI(collKey, collType, collName, createdPath, data) {
@@ -3966,7 +4578,7 @@
         if (data.folder_status) {
             appConfig.library_folders = (data.folder_status.library_folders || []).map(f => f.path);
             renderFolderLists(data.folder_status);
-            renderDrivePies(data.folder_status);
+            renderOfflineStatusAndDrivePies(data.folder_status, false);
         }
         // Guarantee the newly created path exists in root_folders and is set as the collection's root_folder
         if (createdPath && collectionsOverview) {
@@ -4112,7 +4724,7 @@
             if (saveAsPreset && parentFolder) {
                 document.getElementById("collectionsPresetParentInput").value = parentFolder;
             }
-            closeModal("createCustomRootModal");
+            closeDialog("createCustomRootModal");
             statusEl.style.color = "var(--green)";
             statusEl.innerText = data.message;
             applyCreatedRootToCollectionsUI(collKey, collType, collName || folderName, createdPath, data);
@@ -4196,9 +4808,15 @@
 
         try {
             startJobStatusPolling();
-            const targetMovieList = filterMisplacedOnly
+            const rawList = filterMisplacedOnly
                 ? (entry.movies || []).filter(m => m.in_collection_root === false)
                 : (entry.movies || []);
+            const targetMovieList = rawList.filter(m => !m.zero_kb_skipped && !m.in_ignored_folder && !m.location_ignored);
+            if (targetMovieList.length === 0) {
+                statusEl.style.color = "var(--amber)";
+                statusEl.innerText = `No eligible movies to move in '${entry.name}' (all remaining movies are 0 KB or ignored).`;
+                return;
+            }
             const res = await fetch("/api/collections/bulk_move", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
@@ -4207,7 +4825,8 @@
                     collection_id: type === "native" ? entry.id : null,
                     movie_ids: targetMovieList.map(m => m.radarr_id).filter(Boolean),
                     target_root_folder: targetRoot,
-                    create_if_missing: createIfMissing
+                    create_if_missing: createIfMissing,
+                    skip_zero_kb_movies: appConfig.skip_zero_kb_movies !== false
                 })
             });
             const data = await res.json();
@@ -4526,6 +5145,7 @@
         document.getElementById("globalSearchInput").addEventListener("input", () => {
             renderDuplicates();
             renderIntakeQueue();
+            renderEmptyFoldersQueue();
         });
         document.getElementById("stagingRootSelect").addEventListener("change", async () => {
             appConfig.staging_folder = document.getElementById("stagingRootSelect").value;
@@ -4562,6 +5182,22 @@
                 if (skipB) skipB.disabled = true;
                 enqueueAction(`Intake Import: ${item.title}`, execBtn, () => executeIntakeImport(idx));
                 updateBulkIntakeButtonState();
+            }
+        });
+        document.getElementById("includeRadarrTrackedEmptyToggle").addEventListener("change", updatePruneAllEmptyButton);
+        document.getElementById("pruneAllEmptyBtn").addEventListener("click", pruneAllEmptyFolders);
+        document.getElementById("emptyFoldersContainer").addEventListener("click", (e) => {
+            const skipBtn = e.target.closest("[data-skip-empty]");
+            if (skipBtn) {
+                skipEmptyFolder(parseInt(skipBtn.dataset.skipEmpty, 10));
+                return;
+            }
+            const pruneBtn = e.target.closest("[data-prune-empty]");
+            if (pruneBtn) {
+                const idx = parseInt(pruneBtn.dataset.pruneEmpty, 10);
+                const item = lastEmptyFolders[idx];
+                if (!item) return;
+                enqueueAction(`Prune Empty Folder: ${item.name}`, pruneBtn, () => pruneEmptyFolderIndices([idx]));
             }
         });
         document.getElementById("customMovieSearch").addEventListener("input", renderCustomMoviePicker);
@@ -4729,6 +5365,11 @@
                 toggleFolderIgnoredState(ignBtn.dataset.toggleIgnorePath, ignBtn.dataset.toggleIgnoreVal === "1");
                 return;
             }
+            const impBtn = e.target.closest("[data-mark-import-path]");
+            if (impBtn) {
+                startOrCancelImportFolderMove(impBtn.dataset.markImportPath, impBtn);
+                return;
+            }
             const resBtn = e.target.closest("[data-inline-resolve-path]");
             if (resBtn) {
                 resolveMissingFolderAction(resBtn.dataset.inlineResolvePath, resBtn.dataset.inlineResolveAction);
@@ -4737,6 +5378,21 @@
             const btn = e.target.closest("[data-remove-list]");
             if (btn) {
                 removeFolder(btn.dataset.removeList, parseInt(btn.dataset.removeIndex, 10));
+            }
+        });
+
+        document.getElementById("jobQueueSortBtn").addEventListener("click", toggleJobQueueSort);
+        document.getElementById("autoClearJobsToggle").addEventListener("change", toggleAutoClearJobs);
+        document.getElementById("retryAllScheduledBtn").addEventListener("click", () => triggerRetryScheduledNow(""));
+        document.getElementById("retryScheduleList").addEventListener("click", (e) => {
+            const retryBtn = e.target.closest("[data-retry-now-id]");
+            if (retryBtn) {
+                triggerRetryScheduledNow(retryBtn.dataset.retryNowId);
+                return;
+            }
+            const cancelBtn = e.target.closest("[data-cancel-retry-id]");
+            if (cancelBtn) {
+                cancelRetryScheduledItem(cancelBtn.dataset.cancelRetryId);
             }
         });
 
