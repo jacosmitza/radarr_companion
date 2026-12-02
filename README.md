@@ -2,7 +2,7 @@
 
 **A 100% local-first Windows 10/11 Pro utility extending Radarr v3 for multi-drive movie libraries, smart duplicate elimination, stranded intake triage, collection management, and spinning-HDD maintenance.**
 
-> **Author:** Jaco Smit & Google Gemini  
+> **Author:** Jaco Smit (@jacosmitza)  
 > **Runtime:** Local-only Python HTTP server (`http://127.0.0.1:8085`) with an offline, zero-dependency semantic HTML5 dashboard styled to match Radarr v3's dark theme.  
 > **User Manual:** [Download / View the PDF User Manual](Radarr_Companion_User_Manual.pdf)
 
@@ -85,7 +85,7 @@ pyinstaller --clean --noconfirm RadarrCompanion.spec
 
 ## Version History
 
-- **v2.0.1 (2026-11-27)** — Fixed Collections Manager (`fetch_collections_overview()` + `executeBulkMove()`) so **0 KB / unreleased movies** (when `skip_zero_kb_movies` is enabled) and movies located inside **user-ignored folders** (e.g., *Waiting For* / *Missing*) are no longer flagged as `OUTSIDE ROOT` or included in Bulk Move queues.
+- **v2.0.1 (2026-12-02)** — Added **Locked Movie Approve Chain + SQLite Retry Schedule**, **Library → Import Folder 5-second auto-move & full-frame dialog**, **Empty / No-Video Movie Folder Pruning**, **Job Queue Oldest/Newest sort & Auto-clear completed option**, **Non-blocking `GetDriveTypeW` Folder Browser**, sample-clip exclusion in Stranded Intake, persisted Collections preset parent folder (with defensive config merging), and Skip 0 KB / ignored-folder guards in Collections Bulk Move.
 - **v2.0 (2026-11-27)** — Major architecture & workflow milestone:
   - **Local SQLite Database (`radarr_companion.db`):** Transitioned local storage from `config.json` to an embedded WAL-mode SQLite database with automatic one-time migration (preserving `config.json.migrated.bak`) and DPAPI-encrypted secret storage.
   - **Routing Flows & Rules Engine:** Added a priority-ordered movie routing system with built-in **Collection Priority Slots** (*Custom Collections*, *Multi-Movie Native Collections*, and *Single-Release Collections*) that can be ranked above or below normal genre/rating/language/tag/year rules, plus one-click import of Radarr's saved Custom Filters (`/api/v3/customfilter`), dry-run preview, per-movie ignore, and queued Robocopy moves.
@@ -116,7 +116,13 @@ pyinstaller --clean --noconfirm RadarrCompanion.spec
 
 ---
 
+## Code signing policy
+
+- **Attribution:** Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) *(when automated SignPath release signing is enabled)*.
+- **Team Roles:** Committers, Reviewers, and Approvers: `@jacosmitza` (Jaco Smit).
+- **Privacy Policy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
 ## Support & Disclaimer
 
 - Support development: [Donate on Ko-fi](https://ko-fi.com/mrdiealotza)
-- *This project was created with AI assistance (Google Gemini) and independently verified for local-first execution and data minimisation. Always keep backups of critical media configurations.*
+- *This project is built for local-first execution and strict data minimisation. Always keep backups of critical media configurations.*
