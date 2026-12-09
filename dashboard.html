@@ -932,6 +932,11 @@
                     <input type="checkbox" id="skipZeroKbToggle" checked>
                     <span><strong>Skip 0 KB Movies:</strong> Ignore missing / unreleased movies with 0 KB on disk when moving</span>
                 </label>
+
+                <label class="check-label" for="useRadarrQualityProfilesToggle" style="color:var(--muted); font-size:12px;">
+                    <input type="checkbox" id="useRadarrQualityProfilesToggle" checked>
+                    <span><strong>Quality Profiles &amp; Custom Formats:</strong> Use Radarr Quality Profiles &amp; Custom Formats for Duplicate Scoring</span>
+                </label>
             </div>
             <div>
                 <label class="field-label" for="quarantineMode">Inferior Duplicate Safety Mode</label>
@@ -1350,7 +1355,10 @@
 
     <div class="grid-2" style="align-items:start;">
         <section class="card" style="background:var(--bg);" aria-label="Priority-ordered routing rules">
-            <h2>Priority-Ordered Rules &amp; Collection Slots</h2>
+            <h2 style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                <span>Priority-Ordered Rules &amp; Collection Slots</span>
+                <button type="button" class="btn-danger btn-sm" id="deleteAllRoutingRulesBtn" title="Delete all custom and imported routing rules (keeps built-in Collection Slots)">Delete All Custom Rules</button>
+            </h2>
             <ul id="routingRulesList" class="folder-list" style="max-height:280px; margin-bottom:14px;"></ul>
 
             <form id="routingRuleForm" style="border-top:1px solid var(--border); padding-top:12px;">
@@ -1407,8 +1415,9 @@
                     <span>Rule Enabled</span>
                 </label>
 
-                <div style="display:flex; gap:8px;">
+                <div style="display:flex; gap:8px; flex-wrap:wrap;">
                     <button type="submit" class="btn-green btn-sm">Save Rule</button>
+                    <button type="button" class="btn-danger btn-sm" id="deleteRoutingRuleFormBtn" style="display:none;">Delete Rule</button>
                     <button type="button" class="btn-secondary btn-sm" id="resetRoutingFormBtn">New / Reset</button>
                 </div>
             </form>
@@ -1484,6 +1493,7 @@
                 <input type="checkbox" id="autoClearJobsToggle">
                 <span>Auto-clear completed</span>
             </label>
+            <button type="button" class="btn-amber btn-sm" id="continueOtherJobsBtn" style="display:none;" title="Bypass a stalled or paused active job and immediately continue with other queued jobs">Continue With Other Jobs</button>
             <button type="button" class="btn-secondary btn-sm" id="jobQueueSortBtn" title="Switch Job Queue order between Newest First and Oldest First">Newest First &#x2193;</button>
             <button type="button" class="btn-secondary btn-sm" id="refreshJobQueueBtn">Refresh</button>
             <button type="button" class="btn-secondary btn-sm" id="clearJobHistoryBtn">Clear Completed</button>
@@ -1491,6 +1501,12 @@
         </div>
     </div>
     <output id="jobQueueStatus" class="status-output" style="display:block; margin-bottom:10px;" aria-live="polite"></output>
+    <div id="stalledJobNotice" class="card" style="display:none; background:rgba(255,194,48,0.1); border-left:4px solid var(--accent); margin-bottom:12px; padding:10px 12px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+            <span id="stalledJobNoticeText" style="font-size:12px; color:var(--accent);">Current job appears stalled or paused.</span>
+            <button type="button" class="btn-amber btn-sm" id="stalledContinueBtn">Continue With Other Jobs</button>
+        </div>
+    </div>
     <section id="retryScheduleSection" class="card" style="background:var(--bg); margin-bottom:14px; display:none;" aria-label="Locked movie retry schedule">
         <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px; border-bottom:1px solid var(--border); padding-bottom:6px;">
             <strong style="font-size:13px; color:var(--accent);">Locked Movie Retry Schedule <span id="retryScheduleCountBadge" class="badge badge-warn">0</span></strong>
@@ -1555,6 +1571,7 @@
     let promptedMissingOnce = false;
     let actionQueue = []; // [{ id, label, button, run }]
     let actionQueueRunning = false;
+    let currentRunningAction = null; // { id, label, resolveSkip }
     let actionQueueSeq = 0;
     let activeServerInstanceId = null;
     let sessionHeartbeatTimer = null;
@@ -1592,18 +1609,79 @@
 
         while (actionQueue.length > 0) {
             const next = actionQueue.shift();
+            let resolveSkip = null;
+            const skipPromise = new Promise(res => { resolveSkip = res; });
+            currentRunningAction = { id: next.id, label: next.label, resolveSkip };
             updateQueueBadgesFromClient();
             try {
-                await next.run();
+                await Promise.race([
+                    Promise.resolve().then(() => next.run()),
+                    skipPromise
+                ]);
             } catch (err) {
                 console.error("Queued action error:", err);
             }
+            currentRunningAction = null;
             await fetchJobStatusNow();
         }
 
         actionQueueRunning = false;
+        currentRunningAction = null;
         stopJobStatusPolling();
         await fetchJobStatusNow();
+    }
+
+    async function continueWithOtherJobs(promoteQueuedId = null) {
+        const qStatus = document.getElementById("jobQueueStatus");
+        if (promoteQueuedId !== null) {
+            const idx = actionQueue.findIndex(q => q.id === promoteQueuedId);
+            if (idx > 0) {
+                const [chosen] = actionQueue.splice(idx, 1);
+                actionQueue.unshift(chosen);
+            }
+        }
+        if (qStatus) qStatus.innerText = "Bypassing stalled/paused job and continuing with other queued jobs...";
+        try {
+            await fetch("/api/jobs/continue_next", { method: "POST" });
+        } catch (_) {}
+        if (currentRunningAction && typeof currentRunningAction.resolveSkip === "function") {
+            const r = currentRunningAction.resolveSkip;
+            currentRunningAction = null;
+            r("bypassed");
+        } else if (actionQueue.length > 0 && !actionQueueRunning) {
+            processActionQueue();
+        }
+        updateQueueBadgesFromClient();
+        await fetchJobStatusNow();
+        refreshLogs();
+    }
+
+    function removeQueuedAction(queuedId) {
+        const idx = actionQueue.findIndex(q => q.id === queuedId);
+        if (idx < 0) return;
+        const [removed] = actionQueue.splice(idx, 1);
+        if (removed && removed.button) {
+            removed.button.disabled = false;
+            removed.button.innerText = "Approve";
+        }
+        updateQueueBadgesFromClient();
+    }
+
+    async function cancelJobFromQueue(jobId, isRunning) {
+        try {
+            await fetch("/api/jobs/cancel", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ id: jobId })
+            });
+        } catch (_) {}
+        if (isRunning && currentRunningAction && typeof currentRunningAction.resolveSkip === "function") {
+            const r = currentRunningAction.resolveSkip;
+            currentRunningAction = null;
+            r("cancelled");
+        }
+        await fetchJobStatusNow();
+        refreshLogs();
     }
     let lastJobHistoryCache = [];
     let lastRetryScheduleCache = [];
@@ -1665,6 +1743,25 @@
             } else {
                 statusBadge.className = "badge-btn badge-drive";
                 statusBadge.innerText = "Activity: Idle";
+            }
+        }
+
+        // Show stalled/paused bypass controls when a job is active, stalled, or paused
+        const contBtn = document.getElementById("continueOtherJobsBtn");
+        const stallBox = document.getElementById("stalledJobNotice");
+        const stallTxt = document.getElementById("stalledJobNoticeText");
+        const hasActiveOrBlocked = Boolean(active || actionQueueRunning);
+        if (contBtn) {
+            contBtn.style.display = hasActiveOrBlocked ? "inline-block" : "none";
+        }
+        if (stallBox && stallTxt) {
+            if (state.is_stalled || state.is_paused) {
+                stallBox.style.display = "block";
+                const secs = parseInt(state.stalled_seconds || 0, 10);
+                const reasonLabel = state.is_paused ? "paused/waiting" : `stalled (${secs}s without progress)`;
+                stallTxt.innerText = `"${state.job_name || "Current job"}" appears ${reasonLabel}. You can continue with other queued jobs now.`;
+            } else {
+                stallBox.style.display = "none";
             }
         }
 
@@ -1852,12 +1949,15 @@
         }
         const queuedHtml = actionQueue.map((q, idx) => `
             <li class="folder-item" style="flex-direction:column; align-items:stretch; gap:4px; border-left:3px solid var(--accent);">
-                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
                     <div>
                         <span class="badge badge-warn">QUEUED #${idx + 1}</span>
                         <strong style="margin-left:6px;">${escapeHtml(q.label)}</strong>
                     </div>
-                    <span style="font-size:11px; color:var(--muted);">Waiting for current job to finish...</span>
+                    <div style="display:flex; gap:6px; align-items:center;">
+                        <button type="button" class="btn-amber btn-sm" data-run-queued-id="${q.id}" title="Bypass stalled/paused job and run this queued job next">Run Now</button>
+                        <button type="button" class="btn-danger btn-sm" data-remove-queued-id="${q.id}" title="Cancel and remove this job from the queue">Cancel</button>
+                    </div>
                 </div>
             </li>
         `).join("");
@@ -1873,9 +1973,12 @@
                             <span class="badge ${cls}">${escapeHtml(j.state)}${pctTxt}</span>
                             <strong style="margin-left:6px;">${escapeHtml(j.name)}</strong>
                         </div>
-                        <span style="font-size:11px; color:var(--muted); font-family:Consolas, monospace;">
-                            ${escapeHtml(j.started_at)}${j.finished_at ? ` &rarr; ${escapeHtml(j.finished_at)}` : ""}
-                        </span>
+                        <div style="display:flex; gap:8px; align-items:center;">
+                            <span style="font-size:11px; color:var(--muted); font-family:Consolas, monospace;">
+                                ${escapeHtml(j.started_at)}${j.finished_at ? ` &rarr; ${escapeHtml(j.finished_at)}` : ""}
+                            </span>
+                            <button type="button" class="btn-danger btn-sm" data-cancel-job-id="${j.id}" data-cancel-job-running="${j.state === "running" ? "1" : "0"}" title="Cancel and remove this job from the queue">Cancel</button>
+                        </div>
                     </div>
                     <div style="font-size:12px; color:var(--muted);">${escapeHtml(j.detail || "")}</div>
                     ${j.state === "running" ? `<progress class="job-progress" style="margin-bottom:0;" value="${j.percent || 0}" max="100"></progress>` : ""}
@@ -1902,7 +2005,7 @@
 
     function startSessionHeartbeat() {
         if (sessionHeartbeatTimer) return;
-        sessionHeartbeatTimer = setInterval(fetchJobStatusNow, 4000);
+        sessionHeartbeatTimer = setInterval(fetchJobStatusNow, 2000);
     }
 
     function openJobQueueModal() {
@@ -2074,6 +2177,7 @@
         appConfig.radarr_url = data.radarr_url || "http://127.0.0.1:7878";
         appConfig.quarantine_mode = data.quarantine_mode || "recycle_bin";
         appConfig.auto_rename_promoted = data.auto_rename_promoted !== false;
+        appConfig.use_radarr_quality_profiles = data.use_radarr_quality_profiles !== false;
         appConfig.skip_zero_kb_movies = data.skip_zero_kb_movies !== false;
         appConfig.log_retention_days = data.log_retention_days || 30;
         appConfig.torrent_client_type = data.torrent_client_type || "none";
@@ -2086,6 +2190,7 @@
             : "Enter Radarr API Key";
         document.getElementById("quarantineMode").value = appConfig.quarantine_mode;
         document.getElementById("autoRenameToggle").checked = appConfig.auto_rename_promoted;
+        document.getElementById("useRadarrQualityProfilesToggle").checked = appConfig.use_radarr_quality_profiles;
         document.getElementById("skipZeroKbToggle").checked = appConfig.skip_zero_kb_movies;
         document.getElementById("logRetentionDays").value = appConfig.log_retention_days;
         document.getElementById("torrentClientType").value = appConfig.torrent_client_type;
@@ -2602,6 +2707,7 @@
         appConfig.radarr_url = document.getElementById("radarrUrl").value.trim();
         appConfig.quarantine_mode = document.getElementById("quarantineMode").value;
         appConfig.auto_rename_promoted = document.getElementById("autoRenameToggle").checked;
+        appConfig.use_radarr_quality_profiles = document.getElementById("useRadarrQualityProfilesToggle").checked;
         appConfig.skip_zero_kb_movies = document.getElementById("skipZeroKbToggle").checked;
         appConfig.log_retention_days = parseInt(document.getElementById("logRetentionDays").value, 10) || 30;
         appConfig.torrent_client_type = document.getElementById("torrentClientType").value || "none";
@@ -2734,14 +2840,26 @@
                 : `<span class="badge badge-drive">RULE</span>`;
             const crit = r.criteria || {};
             const critParts = [];
-            if (crit.genres && crit.genres.length) critParts.push(`Genres: ${crit.genres.join(", ")}`);
-            if (crit.certifications && crit.certifications.length) critParts.push(`Rating: ${crit.certifications.join("/")}`);
-            if (crit.languages && crit.languages.length) critParts.push(`Lang: ${crit.languages.join(", ")}`);
-            if (crit.tags && crit.tags.length) critParts.push(`Tags: ${crit.tags.join(", ")}`);
-            if (crit.year_min || crit.year_max) critParts.push(`Year: ${crit.year_min || "*"}–${crit.year_max || "*"}`);
+            if (Array.isArray(crit.radarr_filters) && crit.radarr_filters.length) {
+                for (const rf of crit.radarr_filters) {
+                    const vals = Array.isArray(rf.display_values) && rf.display_values.length
+                        ? rf.display_values
+                        : (Array.isArray(rf.value) ? rf.value : (rf.value !== undefined && rf.value !== null ? [rf.value] : []));
+                    const valStr = rf.key && String(rf.key).toLowerCase() === "sizeondisk" && vals.length && !isNaN(Number(vals[0]))
+                        ? `${(Number(vals[0]) / (1024 ** 3)).toFixed(2)} GB`
+                        : vals.join(", ");
+                    critParts.push(`${rf.key} ${rf.type || "="} ${valStr}`);
+                }
+            } else {
+                if (crit.genres && crit.genres.length) critParts.push(`Genres: ${crit.genres.join(", ")}`);
+                if (crit.certifications && crit.certifications.length) critParts.push(`Rating: ${crit.certifications.join("/")}`);
+                if (crit.languages && crit.languages.length) critParts.push(`Lang: ${crit.languages.join(", ")}`);
+                if (crit.tags && crit.tags.length) critParts.push(`Tags: ${crit.tags.join(", ")}`);
+                if (crit.year_min || crit.year_max) critParts.push(`Year: ${crit.year_min || "*"}–${crit.year_max || "*"}`);
+            }
             const subLine = isSlot
-                ? (r.target_root ? `Fallback/Target Root: ${r.target_root}` : "Uses each collection's configured root folder")
-                : `${critParts.join(" | ") || "No criteria set"} &rarr; ${r.target_root || "(No target root set)"}`;
+                ? (r.target_root ? `Fallback/Target Root: ${escapeHtml(r.target_root)}` : "Uses each collection's configured root folder")
+                : `${escapeHtml(critParts.join(" | ") || "No criteria set")} &rarr; ${escapeHtml(r.target_root || "(No target root set)")}`;
 
             return `
                 <li class="folder-item" style="${r.enabled ? "" : "opacity:0.55;"}">
@@ -2758,7 +2876,7 @@
                         <button type="button" class="btn-secondary btn-sm" data-routing-move="${escapeHtml(r.id)}" data-dir="up" ${idx === 0 ? "disabled" : ""} title="Move higher priority">&uarr;</button>
                         <button type="button" class="btn-secondary btn-sm" data-routing-move="${escapeHtml(r.id)}" data-dir="down" ${idx === routingRulesCache.length - 1 ? "disabled" : ""} title="Move lower priority">&darr;</button>
                         <button type="button" class="btn-secondary btn-sm" data-routing-edit="${escapeHtml(r.id)}">Edit</button>
-                        ${isSlot ? "" : `<button type="button" class="btn-danger btn-sm" data-routing-delete="${escapeHtml(r.id)}">Del</button>`}
+                        ${isSlot ? "" : `<button type="button" class="btn-danger btn-sm" data-routing-delete="${escapeHtml(r.id)}" title="Delete this routing rule">Delete</button>`}
                     </div>
                 </li>
             `;
@@ -2779,6 +2897,8 @@
         document.getElementById("routingRuleYearMax").value = "";
         document.getElementById("routingRuleEnabled").checked = true;
         document.getElementById("routingCustomCriteriaWrap").style.display = "block";
+        const delFormBtn = document.getElementById("deleteRoutingRuleFormBtn");
+        if (delFormBtn) delFormBtn.style.display = "none";
     }
 
     function editRoutingRule(ruleId) {
@@ -2799,6 +2919,8 @@
         document.getElementById("routingRuleYearMax").value = c.year_max || "";
         document.getElementById("routingRuleEnabled").checked = Boolean(r.enabled);
         document.getElementById("routingCustomCriteriaWrap").style.display = isSlot ? "none" : "block";
+        const delFormBtn = document.getElementById("deleteRoutingRuleFormBtn");
+        if (delFormBtn) delFormBtn.style.display = isSlot ? "none" : "inline-block";
     }
 
     async function saveRoutingRuleForm() {
@@ -2857,6 +2979,33 @@
         statusEl.innerText = data.message;
         if (data.ok) {
             routingRulesCache = data.rules || [];
+            if (document.getElementById("routingRuleId").value === ruleId) {
+                resetRoutingRuleForm();
+            }
+            renderRoutingRulesList();
+        }
+        refreshLogs();
+    }
+
+    async function deleteAllCustomRoutingRulesUI() {
+        const customCount = (routingRulesCache || []).filter(r => r.rule_type === "custom").length;
+        if (customCount === 0) {
+            const statusEl = document.getElementById("routingStatus");
+            statusEl.style.color = "var(--muted)";
+            statusEl.innerText = "No custom routing rules to delete.";
+            return;
+        }
+        if (!confirm(`Delete all ${customCount} custom/imported routing rule(s)?\n\n(Built-in Collection Priority Slots will be preserved.)`)) {
+            return;
+        }
+        const statusEl = document.getElementById("routingStatus");
+        const res = await fetch("/api/routing/rules/delete_all", { method: "POST" });
+        const data = await res.json();
+        statusEl.style.color = data.ok ? "var(--amber)" : "var(--red)";
+        statusEl.innerText = data.message;
+        if (data.ok) {
+            routingRulesCache = data.rules || [];
+            resetRoutingRuleForm();
             renderRoutingRulesList();
         }
         refreshLogs();
@@ -3194,6 +3343,19 @@
                 `;
             }
 
+            const renderProfileEval = (pe) => {
+                if (!pe) return "";
+                const allowBadge = pe.allowed
+                    ? '<span class="badge badge-online">Allowed</span>'
+                    : '<span class="badge badge-offline">Disallowed</span>';
+                const cfSign = pe.total_cf_score > 0 ? "+" : "";
+                const cfCls = pe.total_cf_score > 0 ? "badge-online" : (pe.total_cf_score < 0 ? "badge-offline" : "badge-drive");
+                const parts = (pe.matched_formats || []).map(f => `${f.name} ${f.score > 0 ? "+" : ""}${f.score}`).join(", ");
+                const cfLabel = `CF Score: ${cfSign}${pe.total_cf_score}${parts ? " [" + parts + "]" : ""}`;
+                const minWarn = pe.meets_min_format_score === false ? ` <span class="badge badge-warn">Below Min (${pe.min_format_score})</span>` : "";
+                return `<div style="margin-top:4px; display:flex; flex-wrap:wrap; gap:5px; align-items:center;">${allowBadge} <span class="badge ${cfCls}">${escapeHtml(cfLabel)}</span>${minWarn}</div>`;
+            };
+
             const losersHtml = g.losers.map(l => `
                 <div class="file-row loser">
                     <div>
@@ -3204,6 +3366,7 @@
                     <div>
                         <div class="file-path">[${escapeHtml(l.role.toUpperCase())}] ${escapeHtml(l.path)}</div>
                         <div class="file-specs">${escapeHtml(l.summary)} <span style="color:var(--muted);">(${escapeHtml(l.method)})</span></div>
+                        ${renderProfileEval(l.profile_eval)}
                     </div>
                     <div class="score-pill" style="color:var(--red);">Score ${l.score}</div>
                 </div>
@@ -3214,6 +3377,7 @@
                     <div class="dup-header">
                         <h3 class="dup-title">${escapeHtml(g.title)}</h3>
                         <div>
+                            ${g.quality_profile_name ? `<span class="badge badge-online">Profile: ${escapeHtml(g.quality_profile_name)}</span>` : ''}
                             <span class="badge ${g.tmdb_matched ? 'badge-online' : 'badge-drive'}">${escapeHtml(w.match_source)}</span>
                             <span class="badge badge-drive">${1 + g.losers.length} Copies</span>
                         </div>
@@ -3228,6 +3392,7 @@
                         <div>
                             <div class="file-path">[${escapeHtml(w.role.toUpperCase())}] ${escapeHtml(w.path)}</div>
                             <div class="file-specs">${escapeHtml(w.summary)} <span style="color:var(--muted);">(${escapeHtml(w.method)})</span></div>
+                            ${renderProfileEval(w.profile_eval)}
                         </div>
                         <div class="score-pill" style="color:var(--green);">Score ${w.score}</div>
                     </div>
@@ -5068,6 +5233,11 @@
         document.getElementById("openUpdateCheckBtn").addEventListener("click", openUpdateCheckModal);
         document.getElementById("confirmCheckUpdateBtn").addEventListener("click", runGitHubUpdateCheck);
         document.getElementById("importRadarrFiltersBtn").addEventListener("click", importRadarrFiltersUI);
+        document.getElementById("deleteAllRoutingRulesBtn").addEventListener("click", deleteAllCustomRoutingRulesUI);
+        document.getElementById("deleteRoutingRuleFormBtn").addEventListener("click", () => {
+            const rid = document.getElementById("routingRuleId").value.trim();
+            if (rid) deleteRoutingRuleUI(rid);
+        });
         document.getElementById("runRoutingPreviewBtn").addEventListener("click", runRoutingPreviewUI);
         document.getElementById("browseRoutingRootBtn").addEventListener("click", () => browseForPath("folder", "routingRuleTargetRoot", "browseRoutingRootBtn", "routingStatus"));
         document.getElementById("resetRoutingFormBtn").addEventListener("click", resetRoutingRuleForm);
@@ -5383,6 +5553,24 @@
 
         document.getElementById("jobQueueSortBtn").addEventListener("click", toggleJobQueueSort);
         document.getElementById("autoClearJobsToggle").addEventListener("change", toggleAutoClearJobs);
+        document.getElementById("continueOtherJobsBtn").addEventListener("click", () => continueWithOtherJobs(null));
+        document.getElementById("stalledContinueBtn").addEventListener("click", () => continueWithOtherJobs(null));
+        document.getElementById("jobQueueList").addEventListener("click", (e) => {
+            const runBtn = e.target.closest("[data-run-queued-id]");
+            if (runBtn) {
+                continueWithOtherJobs(parseInt(runBtn.dataset.runQueuedId, 10));
+                return;
+            }
+            const remBtn = e.target.closest("[data-remove-queued-id]");
+            if (remBtn) {
+                removeQueuedAction(parseInt(remBtn.dataset.removeQueuedId, 10));
+                return;
+            }
+            const cancelBtn = e.target.closest("[data-cancel-job-id]");
+            if (cancelBtn) {
+                cancelJobFromQueue(parseInt(cancelBtn.dataset.cancelJobId, 10), cancelBtn.dataset.cancelJobRunning === "1");
+            }
+        });
         document.getElementById("retryAllScheduledBtn").addEventListener("click", () => triggerRetryScheduledNow(""));
         document.getElementById("retryScheduleList").addEventListener("click", (e) => {
             const retryBtn = e.target.closest("[data-retry-now-id]");

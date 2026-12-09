@@ -85,6 +85,7 @@ else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
     RESOURCE_DIR = BASE_DIR
 
+APP_NAME = "Radarr Companion"
 APP_VERSION = "2.0.1"
 GITHUB_REPO = "jacosmitza/radarr_companion"
 DB_FILE = os.path.join(BASE_DIR, "radarr_companion.db")
@@ -93,8 +94,14 @@ LOG_FILE = os.path.join(BASE_DIR, "radarr_companion.log")
 HTML_FILE = os.path.join(BASE_DIR, "dashboard.html") if os.path.exists(os.path.join(BASE_DIR, "dashboard.html")) else os.path.join(RESOURCE_DIR, "dashboard.html")
 HTTP_HOST = "127.0.0.1"
 HTTP_PORT = 8085
+PEER_APP_NAME = "Sonarr Companion"
+PEER_HOST = "127.0.0.1"
+PEER_PORT = 8086
+PEER_BASE_URL = f"http://{PEER_HOST}:{PEER_PORT}"
+PEER_SCAN_MUTEX_NAME = "Local\\ArrCompanion_DiskScan_Mutex"
 SERVER_INSTANCE_ID = f"{os.getpid()}-{int(time.time() * 1000)}"
 ACTIVE_HTTP_SERVER = None
+CLIENT_CONNECTED_EVENT = threading.Event()
 DB_LOCK = threading.Lock()
 DB_INITIALISED = False
 
@@ -139,6 +146,7 @@ DEFAULT_CONFIG = {
     "radarr_api_key": "",
     "quarantine_mode": "recycle_bin",  # "recycle_bin" or "drive_quarantine"
     "auto_rename_promoted": True,
+    "use_radarr_quality_profiles": True,
     "cached_naming_format": "",
     "log_retention_days": 30,
     "maintenance_enabled": False,
@@ -156,7 +164,7 @@ DEFAULT_CONFIG = {
     "collection_location_ignores": [],  # ["native:123:456", "custom:mcu:1726"] movies ignored for misplaced checks
     "collections_root_parent": "",  # Optional preset parent folder where new collection root folders are created
     "ignored_missing_folders": [],  # Configured folders deleted on an online drive that user chose to ignore
-    "ignored_folders": [],  # Configured folders selectively ignored by the user (e.g. Waiting For / zz Missing)
+    "ignored_folders": [],  # Configured folders selectively ignored by the user (e.g. Waiting For / Missing)
     "import_marked_folders": [],  # Folders intentionally moved from Library -> Download/Intake so Radarr sync won't re-add them
     "torrent_client_type": "none",  # "none", "qbittorrent", "transmission", "deluge"
     "torrent_client_url": "",  # e.g. "http://127.0.0.1:8080"
@@ -235,7 +243,8 @@ JOB_STATE = {
     "current_file": "",
     "file_percent": 0,
     "file_copied_mb": 0.0,
-    "file_total_mb": 0.0
+    "file_total_mb": 0.0,
+    "last_activity_ts": 0.0
 }
 
 
@@ -243,6 +252,7 @@ def begin_job(job_name, status_text, total=1):
     """Registers a new active job in JOB_STATE and JOB_HISTORY."""
     global JOB_SEQ
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_ts = time.time()
     with JOB_LOCK:
         JOB_SEQ += 1
         jid = JOB_SEQ
@@ -269,15 +279,18 @@ def begin_job(job_name, status_text, total=1):
             "current_file": "",
             "file_percent": 0,
             "file_copied_mb": 0.0,
-            "file_total_mb": 0.0
+            "file_total_mb": 0.0,
+            "last_activity_ts": now_ts
         })
         return jid
 
 
 def update_job_progress(**kwargs):
     """Updates the live shared job & file transfer progress state polled by the dashboard."""
+    now_ts = time.time()
     with JOB_LOCK:
         JOB_STATE.update(kwargs)
+        JOB_STATE["last_activity_ts"] = now_ts
         total = int(JOB_STATE.get("overall_total") or 0)
         cur = int(JOB_STATE.get("overall_current") or 0)
         if "overall_percent" not in kwargs:
@@ -292,6 +305,220 @@ def update_job_progress(**kwargs):
                     item["detail"] = JOB_STATE.get("status") or item["detail"]
                     item["percent"] = JOB_STATE.get("overall_percent", 0)
                     break
+        cur_status = JOB_STATE.get("status")
+        cur_pct = JOB_STATE.get("overall_percent", 0)
+    with LOCAL_SCAN_LOCK:
+        if jid is not None and LOCAL_SCAN_STATE.get("job_id") == jid:
+            if cur_status is not None:
+                LOCAL_SCAN_STATE["status"] = str(cur_status)
+            LOCAL_SCAN_STATE["progress"] = int(cur_pct or 0)
+
+
+# --- CROSS-APP PEER DISK SCAN COORDINATION (Radarr Companion <-> Sonarr Companion) ---
+LOCAL_SCAN_LOCK = threading.Lock()
+_LOCAL_SCAN_FALLBACK_LOCK = threading.Lock()
+PEER_WAKE_EVENT = threading.Event()
+LOCAL_SCAN_STATE = {
+    "active": False,
+    "waiting_for_peer": False,
+    "job_id": None,
+    "status": "Idle",
+    "progress": 0,
+    "started_at": 0.0,
+}
+
+_WIN_MUTEX_API_READY = False
+if os.name == "nt":
+    try:
+        _k32 = ctypes.windll.kernel32
+        _k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        _k32.CreateMutexW.restype = wintypes.HANDLE
+        _k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        _k32.WaitForSingleObject.restype = wintypes.DWORD
+        _k32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+        _k32.ReleaseMutex.restype = wintypes.BOOL
+        _k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        _k32.CloseHandle.restype = wintypes.BOOL
+        _WIN_MUTEX_API_READY = True
+    except Exception:
+        _WIN_MUTEX_API_READY = False
+
+
+def get_local_scan_status_payload():
+    """Returns a thread-safe snapshot of this app's local disk scan state for peer IPC."""
+    with LOCAL_SCAN_LOCK:
+        return {
+            "app": APP_NAME,
+            "version": APP_VERSION,
+            "pid": os.getpid(),
+            "port": HTTP_PORT,
+            "scan_active": bool(LOCAL_SCAN_STATE.get("active")),
+            "waiting_for_peer": bool(LOCAL_SCAN_STATE.get("waiting_for_peer")),
+            "scan_job_id": LOCAL_SCAN_STATE.get("job_id"),
+            "scan_status": str(LOCAL_SCAN_STATE.get("status") or "Idle"),
+            "scan_progress": int(LOCAL_SCAN_STATE.get("progress") or 0),
+            "scan_started_at": float(LOCAL_SCAN_STATE.get("started_at") or 0.0),
+        }
+
+
+def query_peer_scan_status(peer_url=None, timeout=0.8):
+    """Queries the sibling companion app over loopback HTTP to check if a disk scan is active."""
+    base = (peer_url or PEER_BASE_URL).rstrip("/")
+    req = urllib.request.Request(f"{base}/api/peer/scan_status", method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.getcode() == 200:
+                data = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+                if isinstance(data, dict) and "scan_active" in data:
+                    return data
+    except Exception:
+        return None
+    return None
+
+
+def notify_peer_scan_event(event_name, peer_url=None, timeout=0.6):
+    """Sends a non-blocking loopback notification to the sibling app so waiting scans wake immediately."""
+    base = (peer_url or PEER_BASE_URL).rstrip("/")
+    payload = json.dumps({
+        "app": APP_NAME,
+        "pid": os.getpid(),
+        "event": event_name,
+        "timestamp": time.time(),
+    }).encode("utf-8")
+
+    def _send():
+        try:
+            req = urllib.request.Request(
+                f"{base}/api/peer/scan_notify",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout):
+                pass
+        except Exception:
+            pass
+
+    threading.Thread(target=_send, name="rc_peer_notify", daemon=True).start()
+
+
+def _try_acquire_os_scan_mutex():
+    """
+    Atomically acquires the shared cross-process disk scan mutex without blocking.
+    Uses a Windows Named Mutex (auto-released by the OS on crash) with a local Lock fallback.
+    Returns a handle/token if acquired, or None if another scan currently holds it.
+    """
+    if os.name == "nt" and _WIN_MUTEX_API_READY:
+        handle = ctypes.windll.kernel32.CreateMutexW(None, False, PEER_SCAN_MUTEX_NAME)
+        if not handle:
+            return None
+        rc = ctypes.windll.kernel32.WaitForSingleObject(handle, 0)
+        # WAIT_OBJECT_0 (0x0) or WAIT_ABANDONED (0x80) both grant ownership
+        if rc in (0x00000000, 0x00000080):
+            return handle
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return None
+    return "fallback" if _LOCAL_SCAN_FALLBACK_LOCK.acquire(blocking=False) else None
+
+
+def _release_os_scan_mutex(handle):
+    """Releases the shared cross-process disk scan mutex acquired by _try_acquire_os_scan_mutex."""
+    if not handle:
+        return
+    if os.name == "nt" and _WIN_MUTEX_API_READY and handle != "fallback":
+        try:
+            ctypes.windll.kernel32.ReleaseMutex(handle)
+        except Exception:
+            pass
+        try:
+            ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+    elif handle == "fallback":
+        try:
+            _LOCAL_SCAN_FALLBACK_LOCK.release()
+        except RuntimeError:
+            pass
+
+
+def acquire_shared_disk_scan_lock(job_id=None, on_wait=None, peer_url=None, poll_interval=2.0):
+    """
+    Coordinates with Sonarr Companion over loopback HTTP + Windows Named Mutex so the two
+    apps never execute heavy disk scans simultaneously. Waits cleanly if the peer is scanning.
+    """
+    waited = False
+    logged_wait = False
+    while True:
+        peer = query_peer_scan_status(peer_url=peer_url)
+        if peer and peer.get("scan_active"):
+            waited = True
+            peer_name = str(peer.get("app") or PEER_APP_NAME)
+            peer_pct = int(peer.get("scan_progress") or 0)
+            peer_msg = str(peer.get("scan_status") or "Scanning drives...")
+            wait_text = f"Waiting for {peer_name} disk scan to finish ({peer_pct}% — {peer_msg})..."
+            with LOCAL_SCAN_LOCK:
+                LOCAL_SCAN_STATE["waiting_for_peer"] = True
+                LOCAL_SCAN_STATE["job_id"] = job_id
+                LOCAL_SCAN_STATE["status"] = wait_text
+            if not logged_wait:
+                log_event(
+                    f"Disk scan deferred: {peer_name} (PID {peer.get('pid', '?')}) is actively scanning drives. Waiting for completion...",
+                    "INFO"
+                )
+                logged_wait = True
+            if on_wait:
+                on_wait(wait_text, peer)
+            PEER_WAKE_EVENT.wait(timeout=poll_interval)
+            PEER_WAKE_EVENT.clear()
+            continue
+
+        handle = _try_acquire_os_scan_mutex()
+        if handle is not None:
+            with LOCAL_SCAN_LOCK:
+                LOCAL_SCAN_STATE.update({
+                    "active": True,
+                    "waiting_for_peer": False,
+                    "job_id": job_id,
+                    "status": "Indexing Radarr library and scanning online drives...",
+                    "progress": 5,
+                    "started_at": time.time(),
+                })
+            if waited:
+                log_event(
+                    f"{PEER_APP_NAME} disk scan finished; acquired shared disk scan lock and starting Radarr Companion scan.",
+                    "INFO"
+                )
+            notify_peer_scan_event("scan_started", peer_url=peer_url)
+            return handle
+
+        waited = True
+        wait_text = f"Waiting for {PEER_APP_NAME} disk scan lock to release..."
+        with LOCAL_SCAN_LOCK:
+            LOCAL_SCAN_STATE["waiting_for_peer"] = True
+            LOCAL_SCAN_STATE["job_id"] = job_id
+            LOCAL_SCAN_STATE["status"] = wait_text
+        if not logged_wait:
+            log_event("Disk scan deferred: shared disk scan mutex is currently held. Waiting for completion...", "INFO")
+            logged_wait = True
+        if on_wait:
+            on_wait(wait_text, peer)
+        PEER_WAKE_EVENT.wait(timeout=poll_interval)
+        PEER_WAKE_EVENT.clear()
+
+
+def release_shared_disk_scan_lock(handle, peer_url=None):
+    """Releases the shared disk scan lock and notifies the sibling companion app."""
+    with LOCAL_SCAN_LOCK:
+        LOCAL_SCAN_STATE.update({
+            "active": False,
+            "waiting_for_peer": False,
+            "job_id": None,
+            "status": "Idle",
+            "progress": 0,
+            "started_at": 0.0,
+        })
+    _release_os_scan_mutex(handle)
+    notify_peer_scan_event("scan_finished", peer_url=peer_url)
 
 
 def finish_job(job_id=None, final_status="Completed", state="completed"):
@@ -459,8 +686,60 @@ def trim_log_file(retention_days):
     return removed_count, len(kept_lines)
 
 
+def focus_existing_browser_window(title_keyword=APP_NAME):
+    """Attempts to bring an existing browser window containing title_keyword to the foreground on Windows."""
+    if os.name != "nt":
+        return False
+    found_hwnds = []
+    try:
+        user32 = ctypes.windll.user32
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        needle = str(title_keyword).lower()
+
+        def _enum_cb(hwnd, _lparam):
+            if user32.IsWindowVisible(hwnd):
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length > 0:
+                    buf = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(hwnd, buf, length + 1)
+                    if needle in buf.value.lower():
+                        found_hwnds.append(hwnd)
+                        return False
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
+        if found_hwnds:
+            hwnd = found_hwnds[0]
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            user32.SetForegroundWindow(hwnd)
+            return True
+    except Exception:
+        return False
+    return False
+
+
 def open_dashboard_browser(url):
-    """Launches the local dashboard in the system's default web browser."""
+    """Focuses an existing Radarr Companion browser window if open, else launches the default web browser."""
+    try:
+        if focus_existing_browser_window(APP_NAME):
+            log_event(f"Focused existing browser window for {APP_NAME}.", "INFO")
+            return
+        webbrowser.open(url, new=2)
+        log_event(f"Launched default web browser at {url}", "INFO")
+    except Exception as exc:
+        log_event(f"Could not auto-launch browser (open {url} manually): {exc}", "WARN")
+
+
+def open_or_reuse_dashboard_browser(url, wait_seconds=2.8):
+    """
+    Waits briefly for an already-open dashboard tab to reconnect and auto-refresh.
+    If an existing tab reconnects, focuses its browser window instead of opening a duplicate tab.
+    """
+    if CLIENT_CONNECTED_EVENT.wait(timeout=wait_seconds):
+        log_event(f"Reused and refreshed existing browser tab for {APP_NAME} (skipped opening duplicate tab).", "INFO")
+        focus_existing_browser_window(APP_NAME)
+        return
     try:
         webbrowser.open(url, new=2)
         log_event(f"Launched default web browser at {url}", "INFO")
@@ -864,6 +1143,7 @@ def load_config():
             if str(p).strip()
         ]
         merged["skip_zero_kb_movies"] = bool(merged.get("skip_zero_kb_movies", True))
+        merged["use_radarr_quality_profiles"] = bool(merged.get("use_radarr_quality_profiles", True))
         merged["auto_clear_completed_jobs"] = bool(merged.get("auto_clear_completed_jobs", False))
         raw_sort = str(merged.get("job_queue_sort") or "newest").strip().lower()
         merged["job_queue_sort"] = raw_sort if raw_sort in ("newest", "oldest") else "newest"
@@ -937,6 +1217,7 @@ def save_config(cfg):
         "radarr_api_key_encrypted": encrypted_api_key,
         "quarantine_mode": cfg.get("quarantine_mode", "recycle_bin"),
         "auto_rename_promoted": bool(cfg.get("auto_rename_promoted", True)),
+        "use_radarr_quality_profiles": bool(cfg.get("use_radarr_quality_profiles", True)),
         "cached_naming_format": str(cfg.get("cached_naming_format") or "").strip(),
         "log_retention_days": retention_days,
         "maintenance_enabled": maint["maintenance_enabled"],
@@ -1464,13 +1745,16 @@ def fetch_radarr_naming_config(cfg):
 
 
 def fetch_radarr_movie_index(cfg):
-    """Loads Radarr's movie library (/api/v3/movie) for TMDB duplicate matching."""
+    """Loads Radarr's movie library (/api/v3/movie), quality profiles, and custom formats via read-only REST API."""
     index = {
         "connected": False,
         "count": 0,
         "path_to_movie": {},
         "tmdb_to_movie": {},
-        "title_year_to_movie": {}
+        "title_year_to_movie": {},
+        "quality_profiles": [],
+        "quality_profiles_by_id": {},
+        "custom_formats": []
     }
     if not cfg.get("radarr_url") or not cfg.get("radarr_api_key"):
         return index
@@ -1485,6 +1769,7 @@ def fetch_radarr_movie_index(cfg):
             year = str(m.get("year") or "")
             imdb_id = m.get("imdbId") or ""
             folder_path = m.get("path", "")
+            qp_id = m.get("qualityProfileId")
 
             if not tmdb_id:
                 continue
@@ -1493,6 +1778,7 @@ def fetch_radarr_movie_index(cfg):
                 "tmdb_id": str(tmdb_id),
                 "imdb_id": str(imdb_id),
                 "radarr_id": movie_id,
+                "quality_profile_id": qp_id,
                 "title": title,
                 "original_title": original_title,
                 "year": year,
@@ -1513,9 +1799,30 @@ def fetch_radarr_movie_index(cfg):
                 if alt_title and year and (alt_title, year) not in index["title_year_to_movie"]:
                     index["title_year_to_movie"][(alt_title, year)] = entry
 
+        try:
+            _, qps = radarr_api_request(cfg, "/api/v3/qualityprofile", method="GET", timeout=8)
+            if isinstance(qps, list):
+                index["quality_profiles"] = qps
+                index["quality_profiles_by_id"] = {
+                    int(p["id"]): p for p in qps if isinstance(p, dict) and p.get("id") is not None
+                }
+        except Exception as exc:
+            log_event(f"Could not fetch Radarr quality profiles: {exc}", "WARN")
+
+        try:
+            _, cfs = radarr_api_request(cfg, "/api/v3/customformat", method="GET", timeout=8)
+            if isinstance(cfs, list):
+                index["custom_formats"] = cfs
+        except Exception as exc:
+            log_event(f"Could not fetch Radarr custom formats: {exc}", "WARN")
+
         index["connected"] = True
         index["count"] = len(movies)
-        log_event(f"Loaded {len(movies)} movies from Radarr API for TMDB duplicate matching.", "INFO")
+        log_event(
+            f"Loaded {len(movies)} movies, {len(index['quality_profiles'])} quality profile(s), "
+            f"and {len(index['custom_formats'])} custom format(s) from Radarr API.",
+            "INFO"
+        )
     except Exception as exc:
         log_event(f"Could not fetch Radarr movie index (using local filename matching): {exc}", "WARN")
 
@@ -1816,6 +2123,350 @@ def inspect_media_file(filepath):
             "achannels": achannels_token,
             "release_group": release_group
         }
+    }
+
+
+# --- RADARR QUALITY PROFILE & CUSTOM FORMAT EVALUATOR ---
+_RADARR_SOURCE_ID_MAP = {
+    1: "cam",
+    2: "telesync",
+    3: "telecine",
+    4: "workprint",
+    5: "dvd",
+    6: "hdtv",
+    7: "webdl",
+    8: "webrip",
+    9: "bluray",
+}
+
+_RADARR_MODIFIER_ID_MAP = {
+    0: "none",
+    1: "regional",
+    2: "screener",
+    3: "raw",
+    4: "brdisk",
+    5: "remux",
+}
+
+_RADARR_LANGUAGE_ID_MAP = {
+    -1: "any",
+    -2: "original",
+    1: "english",
+    2: "french",
+    3: "spanish",
+    4: "german",
+    5: "italian",
+    6: "danish",
+    7: "dutch",
+    8: "japanese",
+    9: "icelandic",
+    10: "chinese",
+    11: "russian",
+    12: "polish",
+    13: "vietnamese",
+    14: "swedish",
+    15: "norwegian",
+    16: "finnish",
+    17: "turkish",
+    18: "portuguese",
+    19: "flemish",
+    20: "greek",
+    21: "korean",
+    22: "hungarian",
+    23: "hebrew",
+    24: "lithuanian",
+    25: "czech",
+    26: "hindi",
+    27: "romanian",
+    28: "thai",
+    29: "bulgarian",
+    30: "ukrainian",
+}
+
+_RADARR_LANG_HINTS = {
+    "english": re.compile(r"\b(eng|english)\b", re.IGNORECASE),
+    "french": re.compile(r"\b(fre|fra|french|vff|vfq|truefrench)\b", re.IGNORECASE),
+    "spanish": re.compile(r"\b(spa|spanish|castellano|latino)\b", re.IGNORECASE),
+    "german": re.compile(r"\b(ger|deu|german)\b", re.IGNORECASE),
+    "italian": re.compile(r"\b(ita|italian)\b", re.IGNORECASE),
+    "japanese": re.compile(r"\b(jpn|jap|japanese)\b", re.IGNORECASE),
+    "korean": re.compile(r"\b(kor|korean)\b", re.IGNORECASE),
+    "chinese": re.compile(r"\b(chi|zho|chinese|mandarin|cantonese)\b", re.IGNORECASE),
+    "russian": re.compile(r"\b(rus|russian)\b", re.IGNORECASE),
+    "dutch": re.compile(r"\b(dut|nld|dutch)\b", re.IGNORECASE),
+    "portuguese": re.compile(r"\b(por|portuguese|dublado)\b", re.IGNORECASE),
+    "multi": re.compile(r"\b(multi|dual[\s._-]?audio)\b", re.IGNORECASE),
+}
+
+_RADARR_EDITION_REGEX = re.compile(
+    r"\{edition-([^}]+)\}|\b(director'?s[\s._-]?cut|extended(?:[\s._-]?(?:edition|cut))?|"
+    r"unrated|theatrical(?:[\s._-]?(?:edition|cut))?|imax(?:[\s._-]?enhanced)?|"
+    r"remastered|final[\s._-]?cut|special[\s._-]?edition|criterion(?:[\s._-]?collection)?|"
+    r"open[\s._-]?matte|ultimate[\s._-]?(?:edition|cut)|collector'?s[\s._-]?edition|3d)\b",
+    re.IGNORECASE
+)
+
+
+def _normalise_radarr_source(raw_source, raw_name="", resolution=0):
+    s = str(raw_source or "").strip().lower().replace("-", "").replace("_", "").replace(" ", "")
+    n = str(raw_name or "").strip().lower()
+    if "remux" in s or "remux" in n:
+        return "remux"
+    if s in ("bluray", "blurayraw", "bdrip", "brrip") or "bluray" in n or "blu-ray" in n:
+        return "bluray"
+    if s in ("web", "webdl") or "webdl" in n or "web-dl" in n:
+        return "webdl"
+    if s in ("webrip",) or "webrip" in n:
+        return "webrip"
+    if s in ("dvd", "dvdr", "dvdrip") or "dvd" in n:
+        return "dvd"
+    if s in ("sdtv",) or "sdtv" in n:
+        return "sdtv"
+    if s in ("tv", "television", "televisionraw", "hdtv", "pdtv", "dsr") or "hdtv" in n:
+        return "sdtv" if (resolution and resolution <= 480 and "hdtv" not in n) else "hdtv"
+    if s in ("cam", "telesync", "telecine", "workprint"):
+        return s
+    return "unknown"
+
+
+def _extract_radarr_candidate_attrs(filepath, specs):
+    stem = os.path.splitext(os.path.basename(filepath))[0]
+    raw_res = str((specs or {}).get("resolution") or "").lower()
+    m_res = re.search(r"(\d{3,4})", raw_res)
+    res_int = int(m_res.group(1)) if m_res else 0
+    if not res_int:
+        m2 = re.search(r"\b(2160p|4k|uhd|1080p|720p|576p|480p|360p)\b", stem, re.IGNORECASE)
+        if m2:
+            rv = m2.group(1).lower()
+            res_int = 2160 if rv in ("4k", "uhd", "2160p") else int(re.sub(r"\D", "", rv) or 0)
+
+    q_full = str(((specs or {}).get("tokens") or {}).get("quality_full") or "")
+    src_norm = _normalise_radarr_source(q_full.split("-")[0] if "-" in q_full else q_full, stem, resolution=res_int)
+    modifier = "remux" if (src_norm == "remux" or re.search(r"\bremux\b", stem, re.IGNORECASE)) else "none"
+    if modifier == "none":
+        if re.search(r"\b(bdmv|br-?disk|iso)\b", stem, re.IGNORECASE):
+            modifier = "brdisk"
+        elif re.search(r"\b(screener|scr|dvdscr)\b", stem, re.IGNORECASE):
+            modifier = "screener"
+        elif re.search(r"\braw-?hd\b", stem, re.IGNORECASE):
+            modifier = "raw"
+
+    release_group = str(((specs or {}).get("tokens") or {}).get("release_group") or extract_release_group(stem) or "").strip()
+    langs = set()
+    for lname, lre in _RADARR_LANG_HINTS.items():
+        if lre.search(stem):
+            langs.add(lname)
+    if not langs:
+        langs.add("english")
+
+    ed_matches = []
+    for em in _RADARR_EDITION_REGEX.finditer(stem):
+        ed_val = (em.group(1) or em.group(2) or "").strip()
+        if ed_val:
+            ed_matches.append(ed_val)
+    edition_str = " ".join(ed_matches)
+
+    size_bytes = int((specs or {}).get("size_bytes") or 0)
+    return {
+        "release_title": stem,
+        "release_group": release_group,
+        "resolution": res_int,
+        "source": src_norm,
+        "base_source": "bluray" if src_norm == "remux" else src_norm,
+        "modifier": modifier,
+        "languages": langs,
+        "edition": edition_str,
+        "size_bytes": size_bytes,
+        "size_gb": float(size_bytes) / (1024 ** 3),
+    }
+
+
+def _radarr_spec_fields_dict(spec):
+    fields = spec.get("fields")
+    if isinstance(fields, dict):
+        return {str(k).lower(): v for k, v in fields.items()}
+    out = {}
+    if isinstance(fields, list):
+        for f in fields:
+            if isinstance(f, dict) and f.get("name"):
+                out[str(f["name"]).lower()] = f.get("value")
+    return out
+
+
+def _eval_radarr_spec(spec, cand):
+    impl = str(spec.get("implementation") or spec.get("implementationName") or "").strip().lower()
+    fields = _radarr_spec_fields_dict(spec)
+    val = fields.get("value")
+
+    raw_match = False
+    if "releasetitle" in impl:
+        pat = str(val or "")
+        if pat:
+            try:
+                raw_match = bool(re.search(pat, cand["release_title"], re.IGNORECASE))
+            except re.error:
+                raw_match = pat.lower() in cand["release_title"].lower()
+    elif "releasegroup" in impl:
+        pat = str(val or "")
+        if pat and cand.get("release_group"):
+            try:
+                raw_match = bool(re.search(pat, cand["release_group"], re.IGNORECASE))
+            except re.error:
+                raw_match = pat.lower() in cand["release_group"].lower()
+    elif "edition" in impl:
+        pat = str(val or "")
+        target_ed = cand.get("edition") or ""
+        if pat and target_ed:
+            try:
+                raw_match = bool(re.search(pat, target_ed, re.IGNORECASE))
+            except re.error:
+                raw_match = pat.lower() in target_ed.lower()
+    elif "source" in impl:
+        if isinstance(val, int) or (isinstance(val, str) and val.isdigit()):
+            target_src = _RADARR_SOURCE_ID_MAP.get(int(val), "unknown")
+        else:
+            target_src = _normalise_radarr_source(str(val or ""))
+        raw_match = target_src != "unknown" and (
+            cand["base_source"] == target_src
+            or cand["source"] == target_src
+            or (target_src == "hdtv" and cand["source"] == "sdtv")
+        )
+    elif "resolution" in impl:
+        try:
+            target_res = int(re.sub(r"\D", "", str(val or "")) or 0)
+        except ValueError:
+            target_res = 0
+        raw_match = target_res > 0 and cand["resolution"] == target_res
+    elif "qualitymodifier" in impl:
+        if isinstance(val, int) or (isinstance(val, str) and val.isdigit()):
+            target_mod = _RADARR_MODIFIER_ID_MAP.get(int(val), "none")
+        else:
+            target_mod = str(val or "none").strip().lower().replace("-", "").replace("_", "")
+        raw_match = cand["modifier"] == target_mod
+    elif "language" in impl:
+        if isinstance(val, int) or (isinstance(val, str) and re.match(r"^-?\d+$", val.strip())):
+            target_lang = _RADARR_LANGUAGE_ID_MAP.get(int(val), "")
+        else:
+            target_lang = str(val or "").strip().lower()
+        if target_lang in ("any", "original"):
+            raw_match = True
+        elif target_lang:
+            raw_match = target_lang in cand["languages"]
+    elif "size" in impl:
+        try:
+            min_gb = float(fields.get("min") or 0.0)
+            max_gb = float(fields.get("max") or 0.0)
+            sz_gb = float(cand["size_gb"])
+            raw_match = (sz_gb >= min_gb) and (max_gb <= 0.0 or sz_gb <= max_gb)
+        except (TypeError, ValueError):
+            raw_match = False
+
+    return (not raw_match) if bool(spec.get("negate")) else raw_match
+
+
+def evaluate_radarr_profile_and_cfs(filepath, specs, profile, custom_formats=None):
+    """
+    Evaluates a duplicate movie candidate against a Radarr Quality Profile's ordered items
+    and its scored Custom Formats. Returns None if no profile is provided.
+    """
+    if not profile or not isinstance(profile, dict):
+        return None
+
+    cand = _extract_radarr_candidate_attrs(filepath, specs)
+    items = profile.get("items") or []
+
+    matched_allowed = False
+    matched_rank = -1
+    matched_q_name = "Unmatched"
+    exact_hit = False
+
+    for idx, entry in enumerate(items):
+        if not isinstance(entry, dict):
+            continue
+        is_allowed = bool(entry.get("allowed", False))
+        leaves = []
+        if isinstance(entry.get("quality"), dict):
+            leaves.append(entry["quality"])
+        for sub in (entry.get("items") or []):
+            if isinstance(sub, dict) and isinstance(sub.get("quality"), dict):
+                leaves.append(sub["quality"])
+
+        for q in leaves:
+            q_name = str(q.get("name") or "")
+            q_res = int(q.get("resolution") or 0)
+            q_src = _normalise_radarr_source(str(q.get("source") or ""), q_name, resolution=q_res)
+            if cand["resolution"] > 0 and q_res == cand["resolution"]:
+                if cand["source"] != "unknown" and q_src == cand["source"]:
+                    matched_allowed = is_allowed
+                    matched_rank = idx
+                    matched_q_name = q_name or f"{q_src.upper()}-{q_res}p"
+                    exact_hit = True
+                    break
+                if not exact_hit and (cand["source"] == "unknown" or (cand["source"] == "hdtv" and q_src == "sdtv")):
+                    if matched_rank < 0 or (is_allowed and not matched_allowed):
+                        matched_allowed = is_allowed
+                        matched_rank = idx
+                        matched_q_name = q_name or f"{q_res}p"
+        if exact_hit:
+            break
+
+    cf_by_id = {}
+    cf_by_name = {}
+    for cf in (custom_formats or []):
+        if not isinstance(cf, dict):
+            continue
+        if cf.get("id") is not None:
+            cf_by_id[int(cf["id"])] = cf
+        if cf.get("name"):
+            cf_by_name[str(cf["name"]).strip().lower()] = cf
+
+    total_cf_score = 0
+    matched_formats = []
+    for fi in (profile.get("formatItems") or []):
+        if not isinstance(fi, dict):
+            continue
+        score = int(fi.get("score") or 0)
+        if score == 0:
+            continue
+        cf_obj = None
+        if fi.get("format") is not None:
+            try:
+                cf_obj = cf_by_id.get(int(fi["format"]))
+            except (TypeError, ValueError):
+                cf_obj = None
+        if cf_obj is None and fi.get("name"):
+            cf_obj = cf_by_name.get(str(fi["name"]).strip().lower())
+        if not cf_obj:
+            continue
+
+        cf_specs = [s for s in (cf_obj.get("specifications") or []) if isinstance(s, dict)]
+        if not cf_specs:
+            continue
+        req_specs = [s for s in cf_specs if s.get("required")]
+        opt_specs = [s for s in cf_specs if not s.get("required")]
+        req_ok = all(_eval_radarr_spec(s, cand) for s in req_specs)
+        opt_ok = True if not opt_specs else any(_eval_radarr_spec(s, cand) for s in opt_specs)
+        if req_ok and opt_ok:
+            total_cf_score += score
+            matched_formats.append({
+                "id": cf_obj.get("id"),
+                "name": str(cf_obj.get("name") or fi.get("name") or f"CF #{fi.get('format')}"),
+                "score": score,
+            })
+
+    min_fmt_score = int(profile.get("minFormatScore") or 0)
+    meets_min = total_cf_score >= min_fmt_score
+
+    return {
+        "profile_id": profile.get("id"),
+        "profile_name": str(profile.get("name") or ""),
+        "matched_quality": matched_q_name,
+        "allowed": matched_allowed,
+        "rank_index": matched_rank,
+        "total_cf_score": total_cf_score,
+        "min_format_score": min_fmt_score,
+        "meets_min_format_score": meets_min,
+        "matched_formats": matched_formats,
     }
 
 
@@ -2171,7 +2822,32 @@ def relaunch_as_administrator():
 # --- MULTI-DRIVE DUPLICATE SCANNER ---
 def scan_all_drives(cfg):
     """Scans all online library and download folders, matching duplicates against Radarr TMDB IDs."""
-    jid = begin_job("Drive Scan", "Indexing Radarr library and scanning online drives...", total=1)
+    jid = begin_job("Drive Scan", "Checking peer scan status and preparing drive scan...", total=1)
+    mutex_handle = None
+    try:
+        mutex_handle = acquire_shared_disk_scan_lock(
+            job_id=jid,
+            on_wait=lambda msg, _peer: update_job_progress(status=msg, overall_percent=0),
+        )
+        update_job_progress(status="Indexing Radarr library and scanning online drives...", overall_percent=5)
+        return _scan_all_drives_locked(cfg, jid)
+    except Exception as exc:
+        finish_job(jid, f"Drive scan failed: {exc}", state="failed")
+        log_event(f"Drive scan failed: {exc}", "ERROR")
+        raise
+    finally:
+        if mutex_handle is not None:
+            release_shared_disk_scan_lock(mutex_handle)
+        else:
+            with LOCAL_SCAN_LOCK:
+                if LOCAL_SCAN_STATE.get("job_id") == jid:
+                    LOCAL_SCAN_STATE["waiting_for_peer"] = False
+                    LOCAL_SCAN_STATE["job_id"] = None
+                    LOCAL_SCAN_STATE["status"] = "Idle"
+
+
+def _scan_all_drives_locked(cfg, jid):
+    """Internal drive scan body executed while holding the shared cross-app disk scan lock."""
     radarr_index = fetch_radarr_movie_index(cfg)
     naming_cfg = fetch_radarr_naming_config(cfg)
     t_connected, active_torrents, t_msg = fetch_active_torrent_paths(cfg)
@@ -2361,7 +3037,38 @@ def scan_all_drives(cfg):
             item_copy["locked"] = is_file_locked(item["path"]) or bool(item_copy.get("seeding"))
             enriched.append(item_copy)
 
-        enriched.sort(key=lambda x: (x["score"], 1 if x["role"] == "library" else 0, x["size_bytes"]), reverse=True)
+        use_qp_scoring = bool(cfg.get("use_radarr_quality_profiles", True))
+        qp_by_id = radarr_index.get("quality_profiles_by_id") or {}
+        cached_cfs = radarr_index.get("custom_formats") or []
+        assigned_qp = None
+        if use_qp_scoring and best_meta and best_meta.get("quality_profile_id") is not None:
+            try:
+                assigned_qp = qp_by_id.get(int(best_meta["quality_profile_id"]))
+            except (TypeError, ValueError):
+                assigned_qp = None
+
+        for item_copy in enriched:
+            item_copy["profile_eval"] = (
+                evaluate_radarr_profile_and_cfs(item_copy["path"], item_copy, assigned_qp, cached_cfs)
+                if assigned_qp is not None
+                else None
+            )
+
+        if assigned_qp is not None:
+            enriched.sort(
+                key=lambda x: (
+                    1 if (x["profile_eval"] and x["profile_eval"]["allowed"]) else 0,
+                    int(x["profile_eval"]["rank_index"]) if x["profile_eval"] else -1,
+                    1 if (x["profile_eval"] and x["profile_eval"]["meets_min_format_score"]) else 0,
+                    int(x["profile_eval"]["total_cf_score"]) if x["profile_eval"] else 0,
+                    1 if x["role"] == "library" else 0,
+                    int(x["score"]),
+                    int(x["size_bytes"]),
+                ),
+                reverse=True,
+            )
+        else:
+            enriched.sort(key=lambda x: (x["score"], 1 if x["role"] == "library" else 0, x["size_bytes"]), reverse=True)
 
         winner = enriched[0]
         losers = enriched[1:]
@@ -2406,6 +3113,8 @@ def scan_all_drives(cfg):
             "tmdb_matched": tmdb_matched,
             "radarr_movie_id": radarr_movie_id,
             "radarr_db_folder": radarr_db_folder if radarr_db_valid else "",
+            "quality_profile_name": assigned_qp.get("name", "") if assigned_qp else "",
+            "scoring_mode": "radarr_profile" if assigned_qp else "builtin",
             "action_type": action_type,
             "target_library_folder": target_library_folder,
             "proposed_filename": proposed_filename,
@@ -3686,11 +4395,16 @@ def _get_directory_size_bytes(path):
     return total
 
 
-def _move_directory_with_external_command(src_dir, dst_dir, overall_index=None, overall_total=None):
+MOVE_STALL_TIMEOUT_SECONDS = 60  # Skip stuck moves after 60s of zero byte progress
+
+
+def _move_directory_with_external_command(src_dir, dst_dir, overall_index=None, overall_total=None, stall_timeout=MOVE_STALL_TIMEOUT_SECONDS):
     """
     Moves a movie folder using Windows' external `robocopy.exe /MOVE /E` command
     (with pre-move lock & free-space safety checks).
     Measures smooth, monotonic byte progress on dst_dir so status-bar percentages never jump erratically.
+    Includes a generous 60-second zero-progress stall watchdog so a stuck move is aborted cleanly
+    and bulk/routing flows automatically continue with the next movie (active transfers never time out).
     Falls back to Python _move_directory_safely only if robocopy.exe is unavailable.
     """
     src_abs = os.path.abspath(src_dir)
@@ -3739,6 +4453,11 @@ def _move_directory_with_external_command(src_dir, dst_dir, overall_index=None, 
         )
 
         stop_monitor = threading.Event()
+        progress_state = {
+            "last_copied": 0,
+            "last_progress_ts": time.time(),
+            "stalled": False
+        }
 
         def _monitor_bytes():
             last_pct = 0
@@ -3746,6 +4465,9 @@ def _move_directory_with_external_command(src_dir, dst_dir, overall_index=None, 
                 if total_size > 0:
                     cur_dst = _get_directory_size_bytes(dst_abs)
                     copied_bytes = max(0, min(total_size, cur_dst - initial_dst_bytes))
+                    if copied_bytes > progress_state["last_copied"]:
+                        progress_state["last_copied"] = copied_bytes
+                        progress_state["last_progress_ts"] = time.time()
                     pct = int((copied_bytes / total_size) * 100)
                     # Strictly monotonic (0..99 while running) so percentage never bounces backward
                     pct = max(last_pct, min(99, pct))
@@ -3779,23 +4501,50 @@ def _move_directory_with_external_command(src_dir, dst_dir, overall_index=None, 
             "/NJS",      # No job summary
             "/NP"        # No erratic stdout percentage spam
         ]
+        proc = None
+        stdout_txt = ""
+        stderr_txt = ""
+        stall_limit = max(10.0, float(stall_timeout or MOVE_STALL_TIMEOUT_SECONDS))
         try:
             with track_active_transfer(src_abs, dst_abs):
-                proc = subprocess.run(
+                proc = subprocess.Popen(
                     cmd,
-                    capture_output=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     text=True,
-                    timeout=7200,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 )
+                while proc.poll() is None:
+                    if (time.time() - progress_state["last_progress_ts"]) >= stall_limit:
+                        progress_state["stalled"] = True
+                        try:
+                            proc.terminate()
+                            proc.wait(timeout=3)
+                        except Exception:
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=2)
+                            except Exception:
+                                pass
+                        break
+                    time.sleep(0.5)
+                try:
+                    stdout_txt, stderr_txt = proc.communicate(timeout=3)
+                except Exception:
+                    pass
         finally:
             stop_monitor.set()
             mon_thread.join(timeout=1.5)
 
+        if progress_state["stalled"]:
+            raise TimeoutError(
+                f"Move stalled with zero progress for {int(stall_limit)}s — skipped to continue with next movie."
+            )
+
         # Robocopy exit codes 0..7 indicate success; >=8 is failure
-        if proc.returncode >= 8:
-            err_lines = [ln.strip() for ln in (proc.stderr or proc.stdout or "").splitlines() if ln.strip()]
-            brief = err_lines[-1] if err_lines else f"robocopy exit code {proc.returncode}"
+        if proc is None or proc.returncode >= 8:
+            err_lines = [ln.strip() for ln in (stderr_txt or stdout_txt or "").splitlines() if ln.strip()]
+            brief = err_lines[-1] if err_lines else f"robocopy exit code {proc.returncode if proc else 'unknown'}"
             raise OSError(f"External robocopy move failed: {brief}")
         update_job_progress(file_percent=100, file_copied_mb=total_mb, file_total_mb=total_mb)
         # Clean up emptied source directory if robocopy left the top-level shell behind
@@ -4547,8 +5296,15 @@ def save_routing_rule(payload):
     with DB_LOCK:
         conn = _get_db_conn()
         try:
-            existing = conn.execute("SELECT priority, rule_type FROM routing_rules WHERE id = ?", (rid,)).fetchone() if rid else None
+            existing = conn.execute("SELECT priority, rule_type, criteria_json FROM routing_rules WHERE id = ?", (rid,)).fetchone() if rid else None
+            existing_crit = {}
             if existing:
+                try:
+                    parsed_c = json.loads(existing["criteria_json"] or "{}")
+                    if isinstance(parsed_c, dict):
+                        existing_crit = parsed_c
+                except Exception:
+                    existing_crit = {}
                 priority = int(payload.get("priority")) if str(payload.get("priority") or "").isdigit() else int(existing["priority"])
                 rule_type = existing["rule_type"]
             else:
@@ -4557,6 +5313,19 @@ def save_routing_rule(payload):
                     rid = f"rule:{slug}-{int(time.time() * 1000) % 100000}"
                 max_p = conn.execute("SELECT COALESCE(MAX(priority), 0) FROM routing_rules").fetchone()[0]
                 priority = int(payload.get("priority")) if str(payload.get("priority") or "").isdigit() else int(max_p) + 10
+
+            # Preserve imported Radarr raw filter conditions when user edits Target Root / Name / Enabled
+            if rule_type == "custom":
+                if "radarr_filters" in raw_crit:
+                    criteria["radarr_filters"] = raw_crit.get("radarr_filters") or []
+                elif existing_crit.get("radarr_filters"):
+                    criteria["radarr_filters"] = existing_crit["radarr_filters"]
+                if not criteria.get("source") and existing_crit.get("source"):
+                    criteria["source"] = existing_crit["source"]
+                if "radarr_filter_type" in raw_crit:
+                    criteria["radarr_filter_type"] = str(raw_crit.get("radarr_filter_type") or "")
+                elif existing_crit.get("radarr_filter_type"):
+                    criteria["radarr_filter_type"] = existing_crit["radarr_filter_type"]
 
             conn.execute(
                 "INSERT OR REPLACE INTO routing_rules (id, priority, name, enabled, rule_type, criteria_json, target_root) "
@@ -4589,6 +5358,23 @@ def delete_routing_rule(rule_id):
             conn.close()
     log_event(f"Routing Rules: Deleted rule '{rid}'.", "INFO")
     return True, "Routing rule deleted."
+
+
+def delete_all_custom_routing_rules():
+    """Deletes all custom/imported routing rules from SQLite while preserving built-in Collection Priority Slots."""
+    if not DB_INITIALISED or not os.path.exists(DB_FILE):
+        init_local_db()
+    with DB_LOCK:
+        conn = _get_db_conn()
+        try:
+            cur = conn.execute("DELETE FROM routing_rules WHERE rule_type = 'custom'")
+            removed = cur.rowcount or 0
+            conn.commit()
+        finally:
+            conn.close()
+    msg = f"Deleted {removed} custom routing rule(s) (built-in Collection Priority Slots preserved)."
+    log_event(f"Routing Rules: {msg}", "INFO")
+    return True, msg, get_routing_rules()
 
 
 def reorder_routing_rule(rule_id, direction):
@@ -4655,27 +5441,47 @@ def toggle_routing_ignore(tmdb_id, title="", ignore_flag=True):
 def import_radarr_custom_filters(cfg):
     """
     Imports Radarr's saved movie Custom Filters (/api/v3/customfilter) into routing_rules
-    as editable starting flow rules.
+    as editable starting flow rules. Supports Radarr v3's 'movieIndex' type (normal Movies view)
+    as well as 'movie'/'movies', resolving tag and language IDs and preserving full filter rules.
     """
     if not cfg.get("radarr_url") or not cfg.get("radarr_api_key"):
         return False, "Configure Radarr URL & API Key in Settings first.", []
     try:
-        _, raw_filters = radarr_api_request(cfg, "/api/v3/customfilter", method="GET", timeout=10)
+        _, raw_filters = radarr_api_request(cfg, "/api/v3/customfilter", method="GET", timeout=15)
         try:
-            _, raw_tags = radarr_api_request(cfg, "/api/v3/tag", method="GET", timeout=8)
+            _, raw_tags = radarr_api_request(cfg, "/api/v3/tag", method="GET", timeout=10)
         except Exception:
             raw_tags = []
         tag_id_to_label = {str(t.get("id")): str(t.get("label") or "").strip() for t in (raw_tags or []) if t.get("id") is not None}
 
-        movie_filters = [f for f in (raw_filters or []) if str(f.get("type") or "").lower() in ("movie", "movies", "")]
+        try:
+            _, raw_langs = radarr_api_request(cfg, "/api/v3/language", method="GET", timeout=10)
+        except Exception:
+            raw_langs = []
+        lang_id_to_name = {str(l.get("id")): str(l.get("name") or "").strip() for l in (raw_langs or []) if l.get("id") is not None}
+
+        all_filters = list(raw_filters or [])
+        # Radarr v3 normal Movies view custom filters use type == "movieIndex"
+        movie_view_types = {"movieindex", "movie", "movies", ""}
+        movie_filters = [f for f in all_filters if str(f.get("type") or "").strip().lower() in movie_view_types]
+        if not movie_filters and all_filters:
+            # Fallback: include any movie-related filter type if a Radarr build uses a different label
+            movie_filters = [f for f in all_filters if "movie" in str(f.get("type") or "").strip().lower()]
+
         if not movie_filters:
-            return True, "No saved movie custom filters found in Radarr (/api/v3/customfilter).", get_routing_rules()
+            found_types = sorted({str(f.get("type") or "(empty)") for f in all_filters})
+            hint = f" (found other filter types: {', '.join(found_types)})" if found_types else ""
+            return True, f"No saved movie custom filters found in Radarr (/api/v3/customfilter){hint}.", get_routing_rules()
+
+        # Sort alphabetically by label so numbered filters (1a., 1b., 2a., 2b., ...) import in priority order
+        movie_filters.sort(key=lambda cf: str(cf.get("label") or "").strip().lower())
 
         imported = 0
         existing_by_id = {r["id"]: r for r in get_routing_rules()}
         for cf in movie_filters:
             cf_id = cf.get("id")
             label = str(cf.get("label") or f"Radarr Filter {cf_id}").strip()
+            cf_type = str(cf.get("type") or "movieIndex").strip()
             rid = f"radarr-filter:{cf_id}" if cf_id is not None else f"radarr-filter:{re.sub(r'[^a-z0-9]+', '-', label.lower()).strip('-')}"
 
             genres = []
@@ -4684,28 +5490,50 @@ def import_radarr_custom_filters(cfg):
             tags = []
             year_min = ""
             year_max = ""
+            preserved_conds = []
+
             for cond in (cf.get("filters") or []):
-                ckey = str(cond.get("key") or "").strip().lower()
-                ctype = str(cond.get("type") or "").strip().lower()
+                if not isinstance(cond, dict):
+                    continue
+                raw_key = str(cond.get("key") or "").strip()
+                ckey = raw_key.lower()
+                ctype = str(cond.get("type") or "equal").strip()
+                ctype_low = ctype.lower()
                 cval = cond.get("value")
                 vals = cval if isinstance(cval, list) else ([cval] if cval is not None else [])
-                str_vals = [str(v).strip() for v in vals if str(v).strip()]
-                if ckey == "genres":
-                    genres.extend(str_vals)
-                elif ckey == "certification":
-                    certs.extend(str_vals)
+                str_vals = [str(v).strip() for v in vals if str(v).strip() != ""]
+
+                # Resolve display-friendly values for tags & languages while keeping raw condition intact
+                display_vals = list(str_vals)
+                if ckey == "tags":
+                    display_vals = [tag_id_to_label.get(sv, sv) for sv in str_vals]
                 elif ckey in ("originallanguage", "languages"):
-                    langs.extend(str_vals)
-                elif ckey == "tags":
-                    for sv in str_vals:
-                        tags.append(tag_id_to_label.get(sv, sv))
-                elif ckey == "year" and str_vals:
-                    if "less" in ctype:
-                        year_max = str_vals[0]
-                    elif "greater" in ctype:
-                        year_min = str_vals[0]
-                    else:
-                        year_min = year_max = str_vals[0]
+                    display_vals = [lang_id_to_name.get(sv, sv) for sv in str_vals]
+
+                preserved_conds.append({
+                    "key": raw_key,
+                    "type": ctype,
+                    "value": cval,
+                    "display_values": display_vals
+                })
+
+                is_negated = ctype_low.startswith("not")
+                if not is_negated:
+                    if ckey == "genres":
+                        genres.extend(str_vals)
+                    elif ckey == "certification":
+                        certs.extend(str_vals)
+                    elif ckey in ("originallanguage", "languages"):
+                        langs.extend(display_vals)
+                    elif ckey == "tags":
+                        tags.extend(display_vals)
+                    elif ckey == "year" and str_vals:
+                        if "less" in ctype_low:
+                            year_max = str_vals[0]
+                        elif "greater" in ctype_low:
+                            year_min = str_vals[0]
+                        else:
+                            year_min = year_max = str_vals[0]
 
             prev = existing_by_id.get(rid)
             save_routing_rule({
@@ -4722,12 +5550,14 @@ def import_radarr_custom_filters(cfg):
                     "tags": tags,
                     "year_min": year_min,
                     "year_max": year_max,
+                    "radarr_filters": preserved_conds,
+                    "radarr_filter_type": cf_type,
                     "source": "radarr_customfilter"
                 }
             })
             imported += 1
 
-        msg = f"Imported {imported} movie filter(s) from Radarr (/api/v3/customfilter). Assign a Target Root Folder to activate each rule."
+        msg = f"Imported {imported} movie custom filter(s) from Radarr (/api/v3/customfilter). Assign a Target Root Folder to activate each rule."
         log_event(f"Routing Rules: {msg}", "INFO")
         return True, msg, get_routing_rules()
     except Exception as exc:
@@ -4735,8 +5565,158 @@ def import_radarr_custom_filters(cfg):
         return False, f"Could not import Radarr custom filters: {exc}", get_routing_rules()
 
 
+def _extract_movie_field_for_filter(mv, key_low, tag_id_to_label):
+    """Extracts a comparable value (scalar or list) from a Radarr movie dict for a customFilter key."""
+    if key_low == "genres":
+        return [str(g).strip().lower() for g in (mv.get("genres") or []) if str(g).strip()]
+    if key_low == "certification":
+        return str(mv.get("certification") or "").strip().lower()
+    if key_low in ("originallanguage", "languages"):
+        ol = mv.get("originalLanguage")
+        if isinstance(ol, dict):
+            vals = []
+            if ol.get("id") is not None:
+                vals.append(str(ol.get("id")).strip().lower())
+            if ol.get("name"):
+                vals.append(str(ol.get("name")).strip().lower())
+            return vals
+        return [str(ol or "").strip().lower()] if ol else []
+    if key_low == "tags":
+        out = []
+        for tid in (mv.get("tags") or []):
+            s_tid = str(tid).strip().lower()
+            out.append(s_tid)
+            lbl = tag_id_to_label.get(str(tid), "").strip().lower()
+            if lbl:
+                out.append(lbl)
+        return out
+    if key_low == "year":
+        return int(mv.get("year") or 0)
+    if key_low == "sizeondisk":
+        return int(mv.get("sizeOnDisk") or 0)
+    if key_low == "runtime":
+        return int(mv.get("runtime") or 0)
+    if key_low == "studio":
+        return str(mv.get("studio") or "").strip().lower()
+    if key_low == "title":
+        return str(mv.get("title") or "").strip().lower()
+    if key_low == "rootfolderpath":
+        return os.path.normcase(os.path.normpath(str(mv.get("rootFolderPath") or "").strip())) if mv.get("rootFolderPath") else ""
+    if key_low == "path":
+        return os.path.normcase(os.path.normpath(str(mv.get("path") or "").strip())) if mv.get("path") else ""
+    if key_low == "hasfile":
+        return bool(mv.get("hasFile"))
+    if key_low == "monitored":
+        return bool(mv.get("monitored"))
+    if key_low == "isavailable":
+        return bool(mv.get("isAvailable"))
+    if key_low == "status":
+        return str(mv.get("status") or "").strip().lower()
+    if key_low == "qualityprofileid":
+        return str(mv.get("qualityProfileId") or "").strip().lower()
+    if key_low == "collection":
+        col = mv.get("collection")
+        if isinstance(col, dict):
+            return str(col.get("title") or col.get("name") or "").strip().lower()
+        return str(col or "").strip().lower()
+    # Generic fallback lookup (case-insensitive key match on mv)
+    for k, v in mv.items():
+        if str(k).lower() == key_low:
+            if isinstance(v, (bool, int, float)):
+                return v
+            if isinstance(v, list):
+                return [str(x).strip().lower() for x in v if str(x).strip()]
+            return str(v or "").strip().lower()
+    return None
+
+
+def _evaluate_single_radarr_filter_cond(mv, cond, tag_id_to_label):
+    """Evaluates one Radarr customFilter condition dict against a movie dict."""
+    key_low = str(cond.get("key") or "").strip().lower()
+    op = str(cond.get("type") or "equal").strip().lower()
+    raw_val = cond.get("value")
+    disp_vals = cond.get("display_values")
+    if not key_low:
+        return True
+
+    mv_val = _extract_movie_field_for_filter(mv, key_low, tag_id_to_label)
+    if mv_val is None:
+        return True  # Unknown Radarr UI-only field; do not falsely block
+
+    # Normalise target values list
+    raw_list = raw_val if isinstance(raw_val, list) else ([raw_val] if raw_val is not None else [])
+    target_strs = [str(v).strip().lower() for v in raw_list if str(v).strip() != ""]
+    if isinstance(disp_vals, list):
+        for dv in disp_vals:
+            s_dv = str(dv).strip().lower()
+            if s_dv and s_dv not in target_strs:
+                target_strs.append(s_dv)
+    if key_low in ("rootfolderpath", "path"):
+        target_strs = [os.path.normcase(os.path.normpath(v)) for v in target_strs if v]
+
+    # Boolean comparison
+    if isinstance(mv_val, bool):
+        if not target_strs:
+            return True
+        target_bool = target_strs[0] in ("true", "1", "yes")
+        if op in ("notequal", "notcontains"):
+            return mv_val != target_bool
+        return mv_val == target_bool
+
+    # Numeric comparison
+    if isinstance(mv_val, (int, float)) and target_strs:
+        try:
+            num_target = float(target_strs[0])
+            if op == "lessthan":
+                return mv_val < num_target
+            if op == "lessthanorequal":
+                return mv_val <= num_target
+            if op == "greaterthan":
+                return mv_val > num_target
+            if op == "greaterthanorequal":
+                return mv_val >= num_target
+            if op == "notequal":
+                return mv_val != num_target
+            if op == "equal":
+                return mv_val == num_target
+        except ValueError:
+            pass
+
+    # List field (genres, tags, originalLanguage)
+    if isinstance(mv_val, list):
+        if not target_strs:
+            return True
+        if op in ("contains", "equal"):
+            return any(t in mv_val for t in target_strs)
+        if op in ("notcontains", "notequal"):
+            return not any(t in mv_val for t in target_strs)
+        return any(any(t in m for m in mv_val) for t in target_strs)
+
+    # String scalar field (certification, studio, rootFolderPath, status, title, collection)
+    s_mv = str(mv_val).strip().lower()
+    if not target_strs:
+        return True
+    if op == "equal":
+        return s_mv in target_strs
+    if op == "notequal":
+        return s_mv not in target_strs
+    if op == "contains":
+        return any(t in s_mv for t in target_strs)
+    if op == "notcontains":
+        return not any(t in s_mv for t in target_strs)
+    if op == "startswith":
+        return any(s_mv.startswith(t) for t in target_strs)
+    if op == "endswith":
+        return any(s_mv.endswith(t) for t in target_strs)
+    return s_mv in target_strs
+
+
 def _movie_matches_custom_rule(mv, criteria, tag_id_to_label):
     """Returns True if Radarr movie dict matches all non-empty criteria of a custom routing rule."""
+    raw_radarr_filters = criteria.get("radarr_filters")
+    if isinstance(raw_radarr_filters, list) and len(raw_radarr_filters) > 0:
+        return all(_evaluate_single_radarr_filter_cond(mv, c, tag_id_to_label) for c in raw_radarr_filters)
+
     req_genres = [g.lower() for g in (criteria.get("genres") or [])]
     req_certs = [c.lower() for c in (criteria.get("certifications") or [])]
     req_langs = [l.lower() for l in (criteria.get("languages") or [])]
@@ -4748,7 +5728,7 @@ def _movie_matches_custom_rule(mv, criteria, tag_id_to_label):
         return False
 
     mv_genres = {str(g).strip().lower() for g in (mv.get("genres") or []) if str(g).strip()}
-    if req_genres and not all(g in mv_genres for g in req_genres):
+    if req_genres and not any(g in mv_genres for g in req_genres):
         return False
 
     mv_cert = str(mv.get("certification") or "").strip().lower()
@@ -6009,6 +6989,8 @@ class CompanionHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/" or self.path.startswith("/?"):
+            if not str(self.headers.get("User-Agent") or "").startswith("Python-urllib"):
+                CLIENT_CONNECTED_EVENT.set()
             if os.path.exists(HTML_FILE):
                 with open(HTML_FILE, "rb") as f:
                     content = f.read()
@@ -6082,7 +7064,13 @@ class CompanionHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "items": list_retry_schedule(include_finished=False)})
             return
 
+        if self.path == "/api/peer/scan_status":
+            self._send_json(get_local_scan_status_payload())
+            return
+
         if self.path == "/api/job_status":
+            if not str(self.headers.get("User-Agent") or "").startswith("Python-urllib"):
+                CLIENT_CONNECTED_EVENT.set()
             with JOB_LOCK:
                 job_copy = dict(JOB_STATE)
                 history_copy = list(JOB_HISTORY[:50])
@@ -6103,6 +7091,12 @@ class CompanionHandler(BaseHTTPRequestHandler):
                     })
             job_copy["history"] = history_copy
             job_copy["active_count"] = 1 if job_copy.get("active") else 0
+            last_ts = float(job_copy.get("last_activity_ts") or 0.0)
+            stalled_secs = int(max(0.0, time.time() - last_ts)) if (job_copy.get("active") and last_ts > 0) else 0
+            status_low = str(job_copy.get("status") or "").lower()
+            job_copy["stalled_seconds"] = stalled_secs
+            job_copy["is_stalled"] = bool(job_copy.get("active") and stalled_secs >= 60)
+            job_copy["is_paused"] = bool(job_copy.get("active") and any(w in status_low for w in ("paused", "stalled", "waiting")))
             job_copy["auto_clear_completed_jobs"] = bool(AUTO_CLEAR_COMPLETED_JOBS)
             job_copy["job_queue_sort"] = JOB_QUEUE_SORT
             job_copy["retry_schedule"] = list_retry_schedule(include_finished=False)
@@ -6222,6 +7216,11 @@ class CompanionHandler(BaseHTTPRequestHandler):
             payload = self._read_json()
             ok, msg = delete_routing_rule(payload.get("id"))
             self._send_json({"ok": ok, "message": msg, "rules": get_routing_rules()}, status=200 if ok else 400)
+            return
+
+        if self.path == "/api/routing/rules/delete_all":
+            ok, msg, rules = delete_all_custom_routing_rules()
+            self._send_json({"ok": ok, "message": msg, "rules": rules}, status=200 if ok else 400)
             return
 
         if self.path == "/api/routing/rules/reorder":
@@ -6608,11 +7607,93 @@ class CompanionHandler(BaseHTTPRequestHandler):
             })
             return
 
+        if self.path == "/api/jobs/continue_next":
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            bypassed_name = ""
+            with JOB_LOCK:
+                if JOB_STATE.get("active"):
+                    bypassed_name = JOB_STATE.get("job_name") or "Active Job"
+                    cur_jid = JOB_STATE.get("job_id")
+                    for item in JOB_HISTORY:
+                        if (cur_jid is not None and item["id"] == cur_jid) or item.get("state") == "running":
+                            item["state"] = "stalled"
+                            prev_detail = item.get("detail") or ""
+                            if "(Bypassed" not in prev_detail:
+                                item["detail"] = f"{prev_detail} (Bypassed by user — continued with other jobs)".strip()
+                            item["finished_at"] = now_str
+                    JOB_STATE.update({
+                        "active": False,
+                        "status": f"Bypassed stalled/paused job ({bypassed_name}) — continuing with other jobs.",
+                        "current_file": "",
+                        "file_percent": 0
+                    })
+            if bypassed_name:
+                log_event(f"Job Queue: User bypassed stalled/paused job '{bypassed_name}' to continue with other jobs.", "WARN")
+                threading.Thread(target=process_retry_schedule_once, daemon=True).start()
+            self._send_json({
+                "ok": True,
+                "bypassed": bypassed_name,
+                "message": (
+                    f"Bypassed '{bypassed_name}' — continuing with queued jobs."
+                    if bypassed_name
+                    else "Queue unlocked — continuing with queued jobs."
+                )
+            })
+            return
+
+        if self.path == "/api/jobs/cancel":
+            payload = self._read_json()
+            raw_id = payload.get("id")
+            try:
+                target_jid = int(raw_id)
+            except (TypeError, ValueError):
+                self._send_json({"ok": False, "message": "Invalid job ID."}, status=400)
+                return
+            removed_name = ""
+            was_active = False
+            with JOB_LOCK:
+                for idx, item in enumerate(JOB_HISTORY):
+                    if item.get("id") == target_jid:
+                        removed_name = item.get("name") or f"Job #{target_jid}"
+                        was_active = (item.get("state") == "running") or (JOB_STATE.get("job_id") == target_jid and JOB_STATE.get("active"))
+                        JOB_HISTORY.pop(idx)
+                        break
+                if JOB_STATE.get("job_id") == target_jid and JOB_STATE.get("active"):
+                    was_active = True
+                    JOB_STATE.update({
+                        "active": False,
+                        "status": f"Cancelled job: {removed_name or f'#{target_jid}'}",
+                        "current_file": "",
+                        "file_percent": 0
+                    })
+            if was_active and "maintenance" in removed_name.lower():
+                stop_maintenance_run()
+            if removed_name:
+                log_event(f"Job Queue: Cancelled and removed '{removed_name}' (ID {target_jid}).", "WARN" if was_active else "INFO")
+            self._send_json({
+                "ok": True,
+                "was_active": was_active,
+                "message": f"Cancelled and removed '{removed_name or f'Job #{target_jid}'}' from the Job Queue."
+            })
+            return
+
         if self.path == "/api/jobs/clear":
             with JOB_LOCK:
                 JOB_HISTORY[:] = [j for j in JOB_HISTORY if j.get("state") == "running"]
             clear_completed_retry_items()
             self._send_json({"ok": True, "message": "Cleared completed job history."})
+            return
+
+        if self.path == "/api/peer/scan_notify":
+            payload = self._read_json()
+            ev = str(payload.get("event") or "").strip().lower()
+            peer_app = str(payload.get("app") or PEER_APP_NAME)
+            if ev == "scan_finished":
+                log_event(f"Received scan completion signal from {peer_app}; waking any waiting disk scan.", "INFO")
+                PEER_WAKE_EVENT.set()
+            elif ev == "scan_started":
+                log_event(f"Peer {peer_app} started a disk scan.", "INFO")
+            self._send_json({"ok": True, "app": APP_NAME})
             return
 
         if self.path == "/api/shutdown":
@@ -7221,9 +8302,13 @@ if __name__ == "__main__":
 
     if "--no-browser" not in sys.argv:
         fresh_url = f"{dashboard_url}/?_t={int(time.time())}"
-        browser_timer = threading.Timer(0.6, open_dashboard_browser, args=(fresh_url,))
-        browser_timer.daemon = True
-        browser_timer.start()
+        browser_thread = threading.Thread(
+            target=open_or_reuse_dashboard_browser,
+            args=(fresh_url,),
+            name="rc_browser_handoff",
+            daemon=True
+        )
+        browser_thread.start()
 
     try:
         server.serve_forever()
