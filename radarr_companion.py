@@ -86,7 +86,7 @@ else:
     RESOURCE_DIR = BASE_DIR
 
 APP_NAME = "Radarr Companion"
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.0.2"
 GITHUB_REPO = "jacosmitza/radarr_companion"
 DB_FILE = os.path.join(BASE_DIR, "radarr_companion.db")
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")  # Legacy JSON (auto-migrated to radarr_companion.db)

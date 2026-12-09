@@ -1,4 +1,4 @@
-# Radarr Companion (v2.0.1)
+# Radarr Companion (v2.0.2)
 
 **A 100% local-first Windows 10/11 Pro utility extending Radarr v3 for multi-drive movie libraries, smart duplicate elimination, stranded intake triage, collection management, and spinning-HDD maintenance.**
 
@@ -85,6 +85,7 @@ pyinstaller --clean --noconfirm RadarrCompanion.spec
 
 ## Version History
 
+- **v2.0.2 (2026-12-09)** — Fixed Radarr Movies-view Custom Filter import (`type: "movieIndex"`) with automatic tag & language ID resolution and full native condition evaluation (`genres`, `studio`, `sizeOnDisk`, `certification`, `originalLanguage`, etc.); added Routing Flows **Delete** / **Delete All Custom Rules** controls; added Job Queue stalled/paused **Continue With Other Jobs**, **Run Now**, and per-job **Cancel** buttons; added a **60-second zero-progress stall watchdog** to `robocopy.exe` folder moves so stuck moves skip cleanly to the next movie while active transfers never time out.
 - **v2.0.1 (2026-12-02)** — Added **Locked Movie Approve Chain + SQLite Retry Schedule**, **Library → Import Folder 5-second auto-move & full-frame dialog**, **Empty / No-Video Movie Folder Pruning**, **Job Queue Oldest/Newest sort & Auto-clear completed option**, **Non-blocking `GetDriveTypeW` Folder Browser**, sample-clip exclusion in Stranded Intake, persisted Collections preset parent folder (with defensive config merging), and Skip 0 KB / ignored-folder guards in Collections Bulk Move.
 - **v2.0 (2026-11-27)** — Major architecture & workflow milestone:
   - **Local SQLite Database (`radarr_companion.db`):** Transitioned local storage from `config.json` to an embedded WAL-mode SQLite database with automatic one-time migration (preserving `config.json.migrated.bak`) and DPAPI-encrypted secret storage.
