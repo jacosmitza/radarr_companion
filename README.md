@@ -1,4 +1,4 @@
-# Radarr Companion (v2.0.2)
+# Radarr Companion (v2.0.3)
 
 **A 100% local-first Windows 10/11 Pro utility extending Radarr v3 for multi-drive movie libraries, smart duplicate elimination, stranded intake triage, collection management, and spinning-HDD maintenance.**
 
@@ -36,7 +36,7 @@ Managing a large Radarr movie library spread across multiple internal and extern
 - **Native & Custom Collections:** Manage Radarr's native TMDB collections alongside custom tag- or movie-based collections (e.g. *Marvel MCU Movies*, *DCU Movies*).
 - **Custom-Tagged Exclusion:** Movies managed by Custom Collections are automatically excluded from general Native Collection scanning to prevent conflicting root-folder warnings.
 - **One-Click `+ Create Folder` (Preset or Prompted Location):** Create a collection-named folder for any Native or Custom collection under a saved preset parent location or a browsed location, automatically register it in Radarr (`/api/v3/rootfolder`), add it to Library folders, and optionally move movies straight into it.
-- **Two-Phase Bulk Move (`robocopy.exe`):** Safely moves entire collections (or only misplaced movies via the *Not in Collection Root Only* filter) with monotonic destination byte-progress tracking, updating Radarr v3 API strictly after disk moves finish.
+- **Two-Phase Bulk Move (Rust `rf_copy.exe` Engine):** Safely moves entire collections (or only misplaced movies via the *Not in Collection Root Only* filter) using concurrent double-buffered Rust I/O (`rf_copy.exe`, with automatic Native Win32 `CopyFileExW` fallback), live MB/s + ETA progress, Pause/Resume, and a 60s stall watchdog — updating Radarr v3 API strictly after disk moves finish.
 - **Bulk Delete & Per-Movie Ignore:** Bulk delete with optional disk quarantine and Radarr Import Exclusion, plus per-movie *Ignore* rules remembered in `config.json`.
 
 ### 5. Library Maintenance (Spinning HDD Defragmentation)
@@ -85,6 +85,7 @@ pyinstaller --clean --noconfirm RadarrCompanion.spec
 
 ## Version History
 
+- **v2.0.3 (2026-12-15)** — Replaced all `robocopy.exe` instances with a native **Rust `rf_copy.exe` sidecar** (concurrent double-buffered reader/writer threads + NTFS pre-allocation, inspired by `gelenmedya/rustyfiles` under MIT, built via GitHub Actions `Build rf_copy Windows Sidecar`) with seamless automatic fallback to **Native Win32 unbuffered `CopyFileExW`** and Python 8 MiB chunked copy; added live **MB/s + ETA**, **Pause / Resume**, optional **Speed Cap (MB/s)**, optional **checksum verification**, and fixed Job Queue 500ms continuous polling & Duplicate Swap `begin_job()` tracking.
 - **v2.0.2 (2026-12-09)** — Fixed Radarr Movies-view Custom Filter import (`type: "movieIndex"`) with automatic tag & language ID resolution and full native condition evaluation (`genres`, `studio`, `sizeOnDisk`, `certification`, `originalLanguage`, etc.); added Routing Flows **Delete** / **Delete All Custom Rules** controls; added Job Queue stalled/paused **Continue With Other Jobs**, **Run Now**, and per-job **Cancel** buttons; added a **60-second zero-progress stall watchdog** to `robocopy.exe` folder moves so stuck moves skip cleanly to the next movie while active transfers never time out.
 - **v2.0.1 (2026-12-02)** — Added **Locked Movie Approve Chain + SQLite Retry Schedule**, **Library → Import Folder 5-second auto-move & full-frame dialog**, **Empty / No-Video Movie Folder Pruning**, **Job Queue Oldest/Newest sort & Auto-clear completed option**, **Non-blocking `GetDriveTypeW` Folder Browser**, sample-clip exclusion in Stranded Intake, persisted Collections preset parent folder (with defensive config merging), and Skip 0 KB / ignored-folder guards in Collections Bulk Move.
 - **v2.0 (2026-11-27)** — Major architecture & workflow milestone:
@@ -116,6 +117,11 @@ pyinstaller --clean --noconfirm RadarrCompanion.spec
 - **v0.1 (2026-11-23)** — Initial release: multi-drive duplicate scanner, TMDB matching, `pymediainfo` scoring, cross-drive safe swap & quarantine, Radarr naming auto-rename, DPAPI encryption, and retention-trimmed logging.
 
 ---
+
+## Credits & Third-Party Attribution
+
+- **Fast Copy Architecture (`rf_copy.exe` & Unbuffered Win32 Copy Engine):** Inspired by the off-thread, high-performance Windows copy engine architecture of [**RustyFiles**](https://github.com/gelenmedya/rustyfiles) by `gelenmedya`, licensed under the **MIT License** (attribution notice included in `rf_copy/LICENSE-RUSTYFILES.txt`).
+  - The optional native 64-bit Rust sidecar (`rf_copy.exe`) is built automatically on GitHub Actions (`Build rf_copy Windows Sidecar` workflow) and can be placed alongside `RadarrCompanion.exe` (or `SonarrCompanion.exe`) for concurrent double-buffered reader/writer pipelining and NTFS pre-allocation. When `rf_copy.exe` is not present, Radarr Companion automatically falls back to its built-in native Win32 unbuffered `CopyFileExW` engine.
 
 ## Code signing policy
 

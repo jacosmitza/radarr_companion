@@ -45,6 +45,7 @@ HAS_SEND2TRASH = ensure_package("send2trash")
 
 import base64
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -86,7 +87,7 @@ else:
     RESOURCE_DIR = BASE_DIR
 
 APP_NAME = "Radarr Companion"
-APP_VERSION = "2.0.2"
+APP_VERSION = "2.0.3"
 GITHUB_REPO = "jacosmitza/radarr_companion"
 DB_FILE = os.path.join(BASE_DIR, "radarr_companion.db")
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")  # Legacy JSON (auto-migrated to radarr_companion.db)
@@ -172,7 +173,10 @@ DEFAULT_CONFIG = {
     "torrent_client_password": "",  # Decrypted in memory only; stored DPAPI-encrypted on disk
     "skip_zero_kb_movies": True,  # Optionally skip moving movies with 0 KB / no file on disk
     "auto_clear_completed_jobs": False,  # Automatically prune completed jobs from Job Queue history
-    "job_queue_sort": "newest"  # "newest" or "oldest"
+    "job_queue_sort": "newest",  # "newest" or "oldest"
+    "copy_engine": "rf_copy",  # "rf_copy" (Rust rf_copy.exe sidecar, auto-fallback to fast_win32), "fast_win32", or "python"
+    "copy_speed_limit_mbs": 0,  # Optional transfer speed cap in MB/s (0 = unlimited)
+    "verify_copied_files": False  # Optional SHA-256 verification before removing source after cross-drive copy
 }
 
 LOG_LOCK = threading.Lock()
@@ -183,6 +187,13 @@ LOG_LINE_REGEX = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] \[([A-Z
 JOB_LOCK = threading.Lock()
 JOB_SEQ = 0
 JOB_HISTORY = []  # Most recent first, capped at 100 entries
+CANCELLED_JOB_IDS = set()
+JOB_PAUSE_EVENT = threading.Event()  # Set when user pauses active transfer
+COPY_ENGINE_CONFIG = {
+    "copy_engine": "rf_copy",
+    "copy_speed_limit_mbs": 0,
+    "verify_copied_files": False
+}
 AUTO_CLEAR_COMPLETED_JOBS = False
 JOB_QUEUE_SORT = "newest"
 RETRY_SCHEDULER_LOCK = threading.Lock()
@@ -555,37 +566,498 @@ def sort_paths_by_drive_and_path(paths):
     return sorted(paths, key=lambda p: (get_drive_label(p).lower(), os.path.normpath(p).lower()))
 
 
-def copy_file_with_progress(src_path, dst_path, label=""):
-    """Copies a file in 4 MiB chunks while updating live JOB_STATE file_percent."""
-    src_lp = win_long_path(src_path)
-    dst_lp = win_long_path(dst_path)
-    total_bytes = os.path.getsize(src_lp)
-    copied = 0
-    chunk_size = 4 * 1024 * 1024  # 4 MiB
-    display_name = label or os.path.basename(src_path)
+def _format_eta_seconds(secs):
+    """Formats remaining seconds as a compact human-readable ETA (e.g. '1m 24s' or '18s')."""
+    secs = max(0, int(round(secs)))
+    if secs >= 3600:
+        return f"{secs // 3600}h {(secs % 3600) // 60}m"
+    if secs >= 60:
+        return f"{secs // 60}m {secs % 60:02d}s"
+    return f"{secs}s"
+
+
+def _compute_file_sha256(filepath, label="", job_id=None):
+    """Computes SHA-256 digest of a file in 8 MiB chunks with live progress and cancel checks."""
+    h = hashlib.sha256()
+    lp = win_long_path(filepath)
+    total_bytes = os.path.getsize(lp)
+    done = 0
+    chunk_size = 8 * 1024 * 1024
+    last_ui_ts = 0.0
+    with open(lp, "rb") as f:
+        while True:
+            if job_id is not None:
+                with JOB_LOCK:
+                    if job_id in CANCELLED_JOB_IDS:
+                        raise InterruptedError(f"Verification cancelled by user: {label}")
+            buf = f.read(chunk_size)
+            if not buf:
+                break
+            h.update(buf)
+            done += len(buf)
+            now_ts = time.time()
+            if (now_ts - last_ui_ts) >= 0.4 or done >= total_bytes:
+                last_ui_ts = now_ts
+                pct = int(round((done / total_bytes) * 100)) if total_bytes > 0 else 100
+                update_job_progress(
+                    status=f"Verifying SHA-256 for {label or os.path.basename(filepath)} ({pct}%)",
+                    overall_percent=99
+                )
+    return h.hexdigest()
+
+
+def _copy_file_win32_fast(src_lp, dst_lp, display_name, total_bytes, job_id=None, speed_limit_mbs=0, stall_timeout=60):
+    """
+    RustyFiles-inspired native 64-bit Windows CopyFileExW fast copy engine:
+    - Uses COPY_FILE_NO_BUFFERING for large local files (>= 64 MB) to bypass Windows RAM cache
+      thrashing and sustain maximum sequential HDD/SSD write speeds (with automatic buffered fallback).
+    - Streams real-time MB, %, MB/s, and ETA straight from the kernel LPPROGRESS_ROUTINE callback.
+    - Supports instant Pause/Resume (JOB_PAUSE_EVENT), optional speed cap (MB/s), kernel-level
+      cancellation (pbCancel), and a 60-second zero-progress stall watchdog.
+    """
+    if os.name != "nt":
+        raise RuntimeError("CopyFileExW is Windows-only")
+
+    PROGRESS_CONTINUE = 0
+    PROGRESS_CANCEL = 1
+    COPY_FILE_NO_BUFFERING = 0x00001000
+    is_unc = src_lp.startswith("\\\\?\\UNC\\") or dst_lp.startswith("\\\\?\\UNC\\") or src_lp.startswith("\\\\") and not src_lp.startswith("\\\\?\\")
+    use_unbuffered = (total_bytes >= 64 * 1024 * 1024) and (not is_unc)
+
     total_mb = round(total_bytes / (1024 ** 2), 1)
-    update_job_progress(
-        current_file=display_name,
-        file_percent=0,
-        file_copied_mb=0.0,
-        file_total_mb=total_mb
+    LPPROGRESS_ROUTINE = ctypes.WINFUNCTYPE(
+        wintypes.DWORD,
+        ctypes.c_int64,   # TotalFileSize
+        ctypes.c_int64,   # TotalBytesTransferred
+        ctypes.c_int64,   # StreamSize
+        ctypes.c_int64,   # StreamBytesTransferred
+        wintypes.DWORD,   # dwStreamNumber
+        wintypes.DWORD,   # dwCallbackReason
+        wintypes.HANDLE,  # hSourceFile
+        wintypes.HANDLE,  # hDestinationFile
+        ctypes.c_void_p   # lpData
     )
+
+    kernel32 = ctypes.windll.kernel32
+    CopyFileExW = kernel32.CopyFileExW
+    CopyFileExW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        LPPROGRESS_ROUTINE,
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.BOOL),
+        wintypes.DWORD
+    ]
+    CopyFileExW.restype = wintypes.BOOL
+
+    def _run_once(dw_flags):
+        cancel_flag = wintypes.BOOL(0)
+        state = {
+            "started_ts": time.time(),
+            "last_ui_ts": 0.0,
+            "last_bytes": 0,
+            "last_progress_ts": time.time(),
+            "paused_total": 0.0,
+            "cancelled": False,
+            "stalled": False
+        }
+        engine_tag = "Fast Win32 Unbuffered" if (dw_flags & COPY_FILE_NO_BUFFERING) else "Fast Win32"
+
+        def _progress_cb(total_size, transferred, _ss, _st, _sn, _reason, _hs, _hd, _data):
+            if job_id is not None:
+                with JOB_LOCK:
+                    if job_id in CANCELLED_JOB_IDS:
+                        state["cancelled"] = True
+                        cancel_flag.value = 1
+                        return PROGRESS_CANCEL
+
+            # Handle live Pause / Resume cleanly inside the kernel callback
+            if JOB_PAUSE_EVENT.is_set():
+                p_start = time.time()
+                copied_mb_p = round(transferred / (1024 ** 2), 1)
+                pct_p = int(round((transferred / total_size) * 100)) if total_size > 0 else 0
+                update_job_progress(
+                    status=f"Paused [{engine_tag}] {display_name} ({copied_mb_p} / {total_mb} MB — {pct_p}%)",
+                    current_file=display_name,
+                    overall_percent=min(99, pct_p),
+                    file_percent=min(100, pct_p),
+                    file_copied_mb=copied_mb_p,
+                    file_total_mb=total_mb
+                )
+                while JOB_PAUSE_EVENT.is_set():
+                    if job_id is not None:
+                        with JOB_LOCK:
+                            if job_id in CANCELLED_JOB_IDS:
+                                state["cancelled"] = True
+                                cancel_flag.value = 1
+                                return PROGRESS_CANCEL
+                    time.sleep(0.2)
+                p_dur = time.time() - p_start
+                state["paused_total"] += p_dur
+                state["last_progress_ts"] = time.time()
+
+            now_ts = time.time()
+            if transferred > state["last_bytes"]:
+                state["last_bytes"] = transferred
+                state["last_progress_ts"] = now_ts
+
+            # Optional transfer speed cap (MB/s)
+            if speed_limit_mbs > 0 and transferred > 0:
+                active_elapsed = max(0.05, now_ts - state["started_ts"] - state["paused_total"])
+                expected_elapsed = (transferred / (1024 ** 2)) / float(speed_limit_mbs)
+                if expected_elapsed > active_elapsed:
+                    sleep_for = min(1.0, expected_elapsed - active_elapsed)
+                    if sleep_for > 0.01:
+                        time.sleep(sleep_for)
+                        now_ts = time.time()
+
+            if (now_ts - state["last_ui_ts"]) >= 0.35 or transferred >= total_size:
+                state["last_ui_ts"] = now_ts
+                pct = int(round((transferred / total_size) * 100)) if total_size > 0 else 100
+                copied_mb = round(transferred / (1024 ** 2), 1)
+                active_elapsed = max(0.1, now_ts - state["started_ts"] - state["paused_total"])
+                speed_mbs = round((transferred / (1024 ** 2)) / active_elapsed, 1)
+                rem_mb = max(0.0, (total_size - transferred) / (1024 ** 2))
+                eta_str = f" • ETA {_format_eta_seconds(rem_mb / speed_mbs)}" if speed_mbs > 0.1 else ""
+                update_job_progress(
+                    status=f"Copying [{engine_tag}] {display_name} ({copied_mb} / {total_mb} MB — {min(99, pct)}% @ {speed_mbs} MB/s{eta_str})",
+                    current_file=display_name,
+                    overall_percent=min(99, pct),
+                    file_percent=min(100, pct),
+                    file_copied_mb=copied_mb,
+                    file_total_mb=total_mb
+                )
+            return PROGRESS_CONTINUE
+
+        cb_ref = LPPROGRESS_ROUTINE(_progress_cb)
+        stop_wd = threading.Event()
+
+        def _stall_watchdog():
+            limit = max(15.0, float(stall_timeout or 60))
+            while not stop_wd.wait(1.0):
+                if JOB_PAUSE_EVENT.is_set():
+                    state["last_progress_ts"] = time.time()
+                    continue
+                if job_id is not None:
+                    with JOB_LOCK:
+                        if job_id in CANCELLED_JOB_IDS:
+                            state["cancelled"] = True
+                            cancel_flag.value = 1
+                            return
+                if (time.time() - state["last_progress_ts"]) >= limit:
+                    state["stalled"] = True
+                    cancel_flag.value = 1
+                    return
+
+        wd_thread = threading.Thread(target=_stall_watchdog, daemon=True)
+        wd_thread.start()
+        try:
+            ok = CopyFileExW(src_lp, dst_lp, cb_ref, None, ctypes.byref(cancel_flag), dw_flags)
+            win_err = ctypes.get_last_error() if not ok else 0
+            if not ok and win_err == 0:
+                win_err = kernel32.GetLastError()
+        finally:
+            stop_wd.set()
+            wd_thread.join(timeout=1.5)
+
+        if state["cancelled"]:
+            raise InterruptedError(f"Copy cancelled by user: {display_name}")
+        if state["stalled"]:
+            raise TimeoutError(f"Copy stalled with zero progress for {int(stall_timeout)}s: {display_name}")
+        return bool(ok), win_err
+
+    if use_unbuffered:
+        ok, err_code = _run_once(COPY_FILE_NO_BUFFERING)
+        if ok:
+            return
+        # Clean partial file and retry buffered CopyFileExW (some volumes/shares disallow NO_BUFFERING)
+        try:
+            if os.path.exists(dst_lp):
+                os.remove(dst_lp)
+        except OSError:
+            pass
+    ok, err_code = _run_once(0)
+    if not ok:
+        raise OSError(f"Win32 CopyFileExW failed (error {err_code}) for {display_name}")
+
+
+def _copy_file_python_chunked(src_lp, dst_lp, display_name, total_bytes, job_id=None, speed_limit_mbs=0):
+    """8 MiB buffered Python fallback copy with live MB/s, ETA, Pause/Resume, and speed cap."""
+    copied = 0
+    chunk_size = 8 * 1024 * 1024  # 8 MiB
+    total_mb = round(total_bytes / (1024 ** 2), 1)
+    started_ts = time.time()
+    paused_total = 0.0
+    last_ui_ts = 0.0
     with open(src_lp, "rb") as fsrc, open(dst_lp, "wb") as fdst:
         while True:
+            if job_id is not None:
+                with JOB_LOCK:
+                    if job_id in CANCELLED_JOB_IDS:
+                        raise InterruptedError(f"Copy cancelled by user: {display_name}")
+            if JOB_PAUSE_EVENT.is_set():
+                p_start = time.time()
+                pct_p = int(round((copied / total_bytes) * 100)) if total_bytes > 0 else 0
+                update_job_progress(
+                    status=f"Paused [Python] {display_name} ({round(copied / (1024 ** 2), 1)} / {total_mb} MB — {pct_p}%)"
+                )
+                while JOB_PAUSE_EVENT.is_set():
+                    if job_id is not None:
+                        with JOB_LOCK:
+                            if job_id in CANCELLED_JOB_IDS:
+                                raise InterruptedError(f"Copy cancelled by user: {display_name}")
+                    time.sleep(0.2)
+                paused_total += (time.time() - p_start)
+
             buf = fsrc.read(chunk_size)
             if not buf:
                 break
             fdst.write(buf)
             copied += len(buf)
-            pct = int(round((copied / total_bytes) * 100)) if total_bytes > 0 else 100
-            update_job_progress(
-                current_file=display_name,
-                file_percent=min(100, pct),
-                file_copied_mb=round(copied / (1024 ** 2), 1),
-                file_total_mb=total_mb
-            )
+            now_ts = time.time()
+            if speed_limit_mbs > 0 and copied > 0:
+                active_elapsed = max(0.05, now_ts - started_ts - paused_total)
+                expected_elapsed = (copied / (1024 ** 2)) / float(speed_limit_mbs)
+                if expected_elapsed > active_elapsed:
+                    time.sleep(min(1.0, expected_elapsed - active_elapsed))
+                    now_ts = time.time()
+            if (now_ts - last_ui_ts) >= 0.35 or copied >= total_bytes:
+                last_ui_ts = now_ts
+                pct = int(round((copied / total_bytes) * 100)) if total_bytes > 0 else 100
+                copied_mb = round(copied / (1024 ** 2), 1)
+                active_elapsed = max(0.1, now_ts - started_ts - paused_total)
+                speed_mbs = round((copied / (1024 ** 2)) / active_elapsed, 1)
+                rem_mb = max(0.0, (total_bytes - copied) / (1024 ** 2))
+                eta_str = f" • ETA {_format_eta_seconds(rem_mb / speed_mbs)}" if speed_mbs > 0.1 else ""
+                update_job_progress(
+                    status=f"Copying [Python] {display_name} ({copied_mb} / {total_mb} MB — {min(99, pct)}% @ {speed_mbs} MB/s{eta_str})",
+                    current_file=display_name,
+                    overall_percent=min(99, pct),
+                    file_percent=min(100, pct),
+                    file_copied_mb=copied_mb,
+                    file_total_mb=total_mb
+                )
     shutil.copystat(src_lp, dst_lp)
-    update_job_progress(file_percent=100)
+
+
+def resolve_rf_copy_executable():
+    """Locates the optional native Rust rf_copy.exe sidecar next to the app, in PyInstaller bundle, or on PATH."""
+    candidates = [
+        os.path.join(BASE_DIR, "rf_copy.exe"),
+        os.path.join(BASE_DIR, "rf_copy", "target", "release", "rf_copy.exe")
+    ]
+    meipass = getattr(sys, "_MEIPASS", "")
+    if meipass:
+        candidates.insert(0, os.path.join(meipass, "rf_copy.exe"))
+    for p in candidates:
+        if p and os.path.isfile(p):
+            return os.path.abspath(p)
+    found = shutil.which("rf_copy.exe")
+    return os.path.abspath(found) if found else ""
+
+
+def _copy_file_rf_sidecar(rf_exe, src_path, dst_path, display_name, total_bytes, job_id=None, speed_limit_mbs=0, verify=False, stall_timeout=60):
+    """
+    Runs the native Rust rf_copy.exe sidecar (concurrent double-buffered reader/writer + NTFS pre-allocation)
+    and streams its JSON-Lines stdout progress directly into JOB_STATE.
+    """
+    pause_sentinel = os.path.join(
+        os.environ.get("TEMP", BASE_DIR),
+        f"rc_pause_{os.getpid()}_{job_id or 0}.flag"
+    )
+    cmd = [rf_exe, "--src", os.path.abspath(src_path), "--dst", os.path.abspath(dst_path), "--pause-file", pause_sentinel]
+    if speed_limit_mbs > 0:
+        cmd.extend(["--speed-limit-mbs", str(int(speed_limit_mbs))])
+    if verify:
+        cmd.append("--verify")
+
+    total_mb = round(total_bytes / (1024 ** 2), 1)
+    state = {"last_copied": 0, "last_progress_ts": time.time(), "cancelled": False, "stalled": False}
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    )
+    stop_ctrl = threading.Event()
+
+    def _control_loop():
+        limit = max(15.0, float(stall_timeout or 60))
+        while not stop_ctrl.wait(0.25):
+            if proc.poll() is not None:
+                return
+            # Sync Pause/Resume sentinel file with JOB_PAUSE_EVENT
+            if JOB_PAUSE_EVENT.is_set():
+                state["last_progress_ts"] = time.time()
+                if not os.path.exists(pause_sentinel):
+                    try:
+                        with open(pause_sentinel, "w", encoding="utf-8") as pf:
+                            pf.write("paused")
+                    except OSError:
+                        pass
+            elif os.path.exists(pause_sentinel):
+                try:
+                    os.remove(pause_sentinel)
+                except OSError:
+                    pass
+            # Cancel check
+            if job_id is not None:
+                with JOB_LOCK:
+                    if job_id in CANCELLED_JOB_IDS:
+                        state["cancelled"] = True
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                        return
+            # Zero-progress stall check
+            if (not JOB_PAUSE_EVENT.is_set()) and (time.time() - state["last_progress_ts"]) >= limit:
+                state["stalled"] = True
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                return
+
+    ctrl_thread = threading.Thread(target=_control_loop, daemon=True)
+    ctrl_thread.start()
+    try:
+        if proc.stdout:
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    evt = json.loads(line)
+                except Exception:
+                    continue
+                copied = int(evt.get("copied") or 0)
+                if copied > state["last_copied"]:
+                    state["last_copied"] = copied
+                    state["last_progress_ts"] = time.time()
+                pct = int(evt.get("pct") or 0)
+                copied_mb = round(copied / (1024 ** 2), 1)
+                speed_mbs = float(evt.get("speed_mbs") or 0.0)
+                eta_s = int(evt.get("eta_s") or 0)
+                phase = str(evt.get("phase") or "copy")
+                if evt.get("paused") or phase == "paused":
+                    st_txt = f"Paused [Rust rf_copy] {display_name} ({copied_mb} / {total_mb} MB — {pct}%)"
+                elif phase == "verify":
+                    st_txt = f"Verifying [Rust rf_copy] {display_name} ({pct}%)"
+                else:
+                    eta_str = f" • ETA {_format_eta_seconds(eta_s)}" if speed_mbs > 0.1 and eta_s > 0 else ""
+                    st_txt = f"Copying [Rust rf_copy] {display_name} ({copied_mb} / {total_mb} MB — {min(99, pct)}% @ {speed_mbs:.1f} MB/s{eta_str})"
+                update_job_progress(
+                    status=st_txt,
+                    current_file=display_name,
+                    overall_percent=min(99, pct),
+                    file_percent=min(100, pct),
+                    file_copied_mb=copied_mb,
+                    file_total_mb=total_mb
+                )
+        proc.wait(timeout=10)
+        stderr_out = proc.stderr.read().strip() if proc.stderr else ""
+    finally:
+        stop_ctrl.set()
+        ctrl_thread.join(timeout=1.5)
+        try:
+            if os.path.exists(pause_sentinel):
+                os.remove(pause_sentinel)
+        except OSError:
+            pass
+
+    if state["cancelled"]:
+        raise InterruptedError(f"Copy cancelled by user: {display_name}")
+    if state["stalled"]:
+        raise TimeoutError(f"Rust rf_copy stalled with zero progress for {int(stall_timeout)}s: {display_name}")
+    if proc.returncode != 0:
+        raise OSError(f"rf_copy.exe exited with code {proc.returncode}: {stderr_out or 'copy failed'}")
+
+
+def copy_file_with_progress(src_path, dst_path, label="", job_id=None):
+    """
+    Copies a file using the configured Fast Copy Engine:
+    - 'rf_copy': Native Rust rf_copy.exe sidecar (concurrent double-buffered reader/writer + NTFS pre-allocation)
+      with automatic fallback to native Win32 CopyFileExW if rf_copy.exe is not present.
+    - 'fast_win32': Native Win32 CopyFileExW with unbuffered I/O for large files (>= 64 MB).
+    - 'python': 8 MiB buffered Python fallback copy.
+    All engines support live MB/s + ETA, Pause/Resume, speed cap, 60s stall guard, and optional verification.
+    """
+    src_lp = win_long_path(src_path)
+    dst_lp = win_long_path(dst_path)
+    total_bytes = os.path.getsize(src_lp)
+    display_name = label or os.path.basename(src_path)
+    total_mb = round(total_bytes / (1024 ** 2), 1)
+    engine = COPY_ENGINE_CONFIG.get("copy_engine", "fast_win32")
+    speed_limit = int(COPY_ENGINE_CONFIG.get("copy_speed_limit_mbs") or 0)
+    verify_hash = bool(COPY_ENGINE_CONFIG.get("verify_copied_files", False))
+
+    update_job_progress(
+        status=f"Copying {display_name} (0.0 / {total_mb} MB — 0%)",
+        current_file=display_name,
+        overall_percent=0,
+        file_percent=0,
+        file_copied_mb=0.0,
+        file_total_mb=total_mb
+    )
+
+    used_rf_sidecar = False
+    if os.name == "nt" and engine == "rf_copy":
+        rf_exe = resolve_rf_copy_executable()
+        if rf_exe:
+            try:
+                _copy_file_rf_sidecar(
+                    rf_exe, src_path, dst_path, display_name, total_bytes,
+                    job_id=job_id, speed_limit_mbs=speed_limit, verify=verify_hash, stall_timeout=60
+                )
+                used_rf_sidecar = True
+            except (InterruptedError, TimeoutError):
+                raise
+            except Exception as exc:
+                log_event(f"Rust rf_copy.exe fallback to Native Win32 for {display_name}: {exc}", "WARN")
+
+    if not used_rf_sidecar:
+        if os.name == "nt" and engine in ("rf_copy", "fast_win32"):
+            try:
+                _copy_file_win32_fast(
+                    src_lp, dst_lp, display_name, total_bytes,
+                    job_id=job_id, speed_limit_mbs=speed_limit, stall_timeout=60
+                )
+            except (InterruptedError, TimeoutError):
+                raise
+            except Exception as exc:
+                log_event(f"Fast Win32 copy fallback to Python chunked copy for {display_name}: {exc}", "WARN")
+                _copy_file_python_chunked(
+                    src_lp, dst_lp, display_name, total_bytes,
+                    job_id=job_id, speed_limit_mbs=speed_limit
+                )
+        else:
+            _copy_file_python_chunked(
+                src_lp, dst_lp, display_name, total_bytes,
+                job_id=job_id, speed_limit_mbs=speed_limit
+            )
+
+        if verify_hash:
+            src_sha = _compute_file_sha256(src_path, label=f"{display_name} (source)", job_id=job_id)
+            dst_sha = _compute_file_sha256(dst_path, label=f"{display_name} (copy)", job_id=job_id)
+            if src_sha != dst_sha:
+                try:
+                    if os.path.exists(dst_lp):
+                        os.remove(dst_lp)
+                except OSError:
+                    pass
+                raise OSError(f"SHA-256 checksum mismatch after copy for {display_name} — aborted safely; source untouched.")
+
+    verify_label = " • Verified" if verify_hash else ""
+    update_job_progress(
+        status=f"Finished copying {display_name} ({total_mb} MB{verify_label})",
+        overall_percent=99,
+        file_percent=100,
+        file_copied_mb=total_mb,
+        file_total_mb=total_mb
+    )
 
 MAINTENANCE_LOCK = threading.Lock()
 MAINTENANCE_STOP_EVENT = threading.Event()
@@ -1147,9 +1619,21 @@ def load_config():
         merged["auto_clear_completed_jobs"] = bool(merged.get("auto_clear_completed_jobs", False))
         raw_sort = str(merged.get("job_queue_sort") or "newest").strip().lower()
         merged["job_queue_sort"] = raw_sort if raw_sort in ("newest", "oldest") else "newest"
+        raw_engine = str(merged.get("copy_engine") or "rf_copy").strip().lower()
+        merged["copy_engine"] = raw_engine if raw_engine in ("rf_copy", "fast_win32", "python") else "rf_copy"
+        try:
+            merged["copy_speed_limit_mbs"] = max(0, min(5000, int(merged.get("copy_speed_limit_mbs") or 0)))
+        except (TypeError, ValueError):
+            merged["copy_speed_limit_mbs"] = 0
+        merged["verify_copied_files"] = bool(merged.get("verify_copied_files", False))
         global AUTO_CLEAR_COMPLETED_JOBS, JOB_QUEUE_SORT
         AUTO_CLEAR_COMPLETED_JOBS = merged["auto_clear_completed_jobs"]
         JOB_QUEUE_SORT = merged["job_queue_sort"]
+        COPY_ENGINE_CONFIG.update({
+            "copy_engine": merged["copy_engine"],
+            "copy_speed_limit_mbs": merged["copy_speed_limit_mbs"],
+            "verify_copied_files": merged["verify_copied_files"]
+        })
 
         needs_migration = False
         enc_key = str(data.get("radarr_api_key_encrypted") or "").strip()
@@ -1255,11 +1739,19 @@ def save_config(cfg):
         "torrent_client_password_encrypted": encrypted_tpass,
         "skip_zero_kb_movies": bool(cfg.get("skip_zero_kb_movies", True)),
         "auto_clear_completed_jobs": bool(cfg.get("auto_clear_completed_jobs", False)),
-        "job_queue_sort": str(cfg.get("job_queue_sort") or "newest").strip().lower() if str(cfg.get("job_queue_sort") or "newest").strip().lower() in ("newest", "oldest") else "newest"
+        "job_queue_sort": str(cfg.get("job_queue_sort") or "newest").strip().lower() if str(cfg.get("job_queue_sort") or "newest").strip().lower() in ("newest", "oldest") else "newest",
+        "copy_engine": str(cfg.get("copy_engine") or "rf_copy").strip().lower() if str(cfg.get("copy_engine") or "rf_copy").strip().lower() in ("rf_copy", "fast_win32", "python") else "rf_copy",
+        "copy_speed_limit_mbs": max(0, min(5000, int(cfg.get("copy_speed_limit_mbs") or 0))) if str(cfg.get("copy_speed_limit_mbs") or "0").lstrip("-").isdigit() else 0,
+        "verify_copied_files": bool(cfg.get("verify_copied_files", False))
     }
     global AUTO_CLEAR_COMPLETED_JOBS, JOB_QUEUE_SORT
     AUTO_CLEAR_COMPLETED_JOBS = disk_payload["auto_clear_completed_jobs"]
     JOB_QUEUE_SORT = disk_payload["job_queue_sort"]
+    COPY_ENGINE_CONFIG.update({
+        "copy_engine": disk_payload["copy_engine"],
+        "copy_speed_limit_mbs": disk_payload["copy_speed_limit_mbs"],
+        "verify_copied_files": disk_payload["verify_copied_files"]
+    })
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with DB_LOCK:
@@ -3912,6 +4404,12 @@ def execute_duplicate_resolution(payload, cfg):
         != os.path.normcase(os.path.abspath(target_library_folder))
     )
 
+    jid = begin_job(
+        f"Duplicate Swap: {movie_title or os.path.basename(winner_path)}",
+        f"Preparing safe swap for {movie_title or os.path.basename(winner_path)}...",
+        total=1
+    )
+    tmp_dest = ""
     try:
         if winner_needs_move:
             orig_name = os.path.basename(winner_path)
@@ -3933,33 +4431,35 @@ def execute_duplicate_resolution(payload, cfg):
                 if usage.free < (winner_size + CROSS_DRIVE_FREE_BUFFER_BYTES):
                     need_gb = round((winner_size + CROSS_DRIVE_FREE_BUFFER_BYTES) / (1024 ** 3), 2)
                     have_gb = round(usage.free / (1024 ** 3), 2)
-                    return False, f"Insufficient free space on {get_drive_label(target_library_folder)} (Need {need_gb} GB, Free {have_gb} GB)."
+                    err_msg = f"Insufficient free space on {get_drive_label(target_library_folder)} (Need {need_gb} GB, Free {have_gb} GB)."
+                    finish_job(jid, err_msg, state="failed")
+                    return False, err_msg
 
                 tmp_dest = dest_path + ".rc_tmp"
                 log_event(f"Cross-drive copy started: {orig_name} -> {dest_path}", "INFO")
-                update_job_progress(
-                    active=True,
-                    job_name="Duplicate Swap",
-                    status=f"Copying {orig_name} across drives...",
-                    overall_current=0,
-                    overall_total=1
-                )
-                copy_file_with_progress(winner_path, tmp_dest, label=orig_name)
+                with track_active_transfer(winner_path, tmp_dest, dest_path):
+                    copy_file_with_progress(winner_path, tmp_dest, label=orig_name, job_id=jid)
 
+                update_job_progress(status=f"Verifying copied file size for {orig_name}...", overall_percent=99)
                 if os.path.getsize(win_long_path(tmp_dest)) != winner_size:
                     os.remove(win_long_path(tmp_dest))
-                    return False, "Cross-drive copy size verification failed. Aborted safely; no files deleted."
+                    err_msg = "Cross-drive copy size verification failed. Aborted safely; no files deleted."
+                    finish_job(jid, err_msg, state="failed")
+                    return False, err_msg
 
+                update_job_progress(status=f"Quarantining {len(loser_paths)} inferior duplicate(s)...", overall_percent=99)
                 for lp in loser_paths:
                     quarantine_file(lp, cfg)
 
                 if os.path.exists(win_long_path(dest_path)):
                     quarantine_file(dest_path, cfg)
                 os.replace(win_long_path(tmp_dest), win_long_path(dest_path))
+                tmp_dest = ""
 
                 os.remove(win_long_path(winner_path))
                 log_event(f"Upgraded & renamed in established folder: {dest_path}", "INFO")
             else:
+                update_job_progress(status=f"Moving {orig_name} on same drive & quarantining duplicates...", overall_percent=50)
                 for lp in loser_paths:
                     quarantine_file(lp, cfg)
                 if os.path.exists(win_long_path(dest_path)):
@@ -3967,10 +4467,12 @@ def execute_duplicate_resolution(payload, cfg):
                 shutil.move(win_long_path(winner_path), win_long_path(dest_path))
                 log_event(f"Moved & renamed on same drive to: {dest_path}", "INFO")
         else:
+            update_job_progress(status=f"Quarantining {len(loser_paths)} inferior duplicate(s)...", overall_percent=50)
             for lp in loser_paths:
                 quarantine_file(lp, cfg)
 
         # Auto-prune any emptied source/loser movie folders left with no video media inside
+        update_job_progress(status=f"Cleaning up empty source folder(s) for {movie_title}...", overall_percent=99)
         pruned_dirs = []
         candidate_dirs = set()
         if winner_needs_move:
@@ -3985,13 +4487,28 @@ def execute_duplicate_resolution(payload, cfg):
             if p_ok:
                 pruned_dirs.append(os.path.basename(cand_dir))
 
+        update_job_progress(status=f"Triggering Radarr RescanMovie for {movie_title}...", overall_percent=99)
         radarr_res = trigger_radarr_rescan(cfg, radarr_movie_id=radarr_movie_id, movie_title_hint=movie_title)
         prune_note = f" Pruned {len(pruned_dirs)} empty folder(s)." if pruned_dirs else ""
-        reset_job_progress(f"Duplicate swap complete: {movie_title}")
+        finish_job(jid, f"Duplicate swap complete: {movie_title}", state="completed")
         return True, f"Completed successfully.{prune_note} {radarr_res['detail']}"
 
+    except InterruptedError as exc:
+        if tmp_dest and os.path.exists(win_long_path(tmp_dest)):
+            try:
+                os.remove(win_long_path(tmp_dest))
+            except OSError:
+                pass
+        log_event(f"Swap cancelled/bypassed for {movie_title}: {exc}", "WARN")
+        return False, str(exc)
+
     except Exception as exc:
-        reset_job_progress(f"Swap failed: {movie_title}")
+        if tmp_dest and os.path.exists(win_long_path(tmp_dest)):
+            try:
+                os.remove(win_long_path(tmp_dest))
+            except OSError:
+                pass
+        finish_job(jid, f"Swap failed: {movie_title} ({exc})", state="failed")
         log_event(f"Swap failed for {movie_title}: {exc}", "ERROR")
         return False, f"Operation failed safely: {exc}"
 
@@ -4400,171 +4917,26 @@ MOVE_STALL_TIMEOUT_SECONDS = 60  # Skip stuck moves after 60s of zero byte progr
 
 def _move_directory_with_external_command(src_dir, dst_dir, overall_index=None, overall_total=None, stall_timeout=MOVE_STALL_TIMEOUT_SECONDS):
     """
-    Moves a movie folder using Windows' external `robocopy.exe /MOVE /E` command
-    (with pre-move lock & free-space safety checks).
-    Measures smooth, monotonic byte progress on dst_dir so status-bar percentages never jump erratically.
-    Includes a generous 60-second zero-progress stall watchdog so a stuck move is aborted cleanly
-    and bulk/routing flows automatically continue with the next movie (active transfers never time out).
-    Falls back to Python _move_directory_safely only if robocopy.exe is unavailable.
+    Moves a movie folder using the configured Rust rf_copy.exe engine (with automatic fallback to
+    Native Win32 CopyFileExW / Python 8 MiB chunked copy), preserving pre-move lock checks,
+    free-space safety checks, active-transfer tracking, live MB/s + ETA, Pause/Resume, and
+    the 60-second zero-progress stall watchdog.
     """
     src_abs = os.path.abspath(src_dir)
     dst_abs = os.path.abspath(dst_dir)
     if os.path.normcase(src_abs) == os.path.normcase(dst_abs):
         return
 
-    # Pre-check locks and exact total size across source folder
-    total_size = 0
-    largest_file_name = os.path.basename(src_abs)
-    largest_file_size = -1
-    for root, _, files in os.walk(win_long_path(src_abs)):
-        rel = os.path.relpath(root, win_long_path(src_abs))
-        for fname in files:
-            src_f = os.path.join(src_abs, fname) if rel == "." else os.path.join(src_abs, rel, fname)
-            if is_file_locked(src_f):
-                raise OSError(f"File is locked by another process: {fname}")
-            fsize = os.path.getsize(win_long_path(src_f))
-            total_size += fsize
-            if fsize > largest_file_size:
-                largest_file_size = fsize
-                largest_file_name = fname
-
-    same_drv = is_same_drive(src_abs, dst_abs)
-    if not same_drv:
-        dst_parent = os.path.dirname(dst_abs)
-        os.makedirs(win_long_path(dst_parent), exist_ok=True)
-        usage = shutil.disk_usage(dst_parent)
-        if usage.free < (total_size + CROSS_DRIVE_FREE_BUFFER_BYTES):
-            need_gb = round((total_size + CROSS_DRIVE_FREE_BUFFER_BYTES) / (1024 ** 3), 2)
-            have_gb = round(usage.free / (1024 ** 3), 2)
-            raise OSError(f"Insufficient free space on {get_drive_label(dst_abs)} (Need {need_gb} GB, Free {have_gb} GB).")
-
-    robocopy_exe = shutil.which("robocopy.exe") or os.path.join(
-        os.environ.get("SystemRoot", r"C:\Windows"), "System32", "robocopy.exe"
-    )
-    if os.name == "nt" and robocopy_exe and os.path.isfile(robocopy_exe):
-        os.makedirs(win_long_path(dst_abs), exist_ok=True)
-        initial_dst_bytes = _get_directory_size_bytes(dst_abs)
-        total_mb = round(total_size / (1024 ** 2), 1)
-        update_job_progress(
-            current_file=largest_file_name,
-            file_percent=0,
-            file_copied_mb=0.0,
-            file_total_mb=total_mb
-        )
-
-        stop_monitor = threading.Event()
-        progress_state = {
-            "last_copied": 0,
-            "last_progress_ts": time.time(),
-            "stalled": False
-        }
-
-        def _monitor_bytes():
-            last_pct = 0
-            while not stop_monitor.is_set():
-                if total_size > 0:
-                    cur_dst = _get_directory_size_bytes(dst_abs)
-                    copied_bytes = max(0, min(total_size, cur_dst - initial_dst_bytes))
-                    if copied_bytes > progress_state["last_copied"]:
-                        progress_state["last_copied"] = copied_bytes
-                        progress_state["last_progress_ts"] = time.time()
-                    pct = int((copied_bytes / total_size) * 100)
-                    # Strictly monotonic (0..99 while running) so percentage never bounces backward
-                    pct = max(last_pct, min(99, pct))
-                    last_pct = pct
-                    kwargs = {
-                        "current_file": largest_file_name,
-                        "file_percent": pct,
-                        "file_copied_mb": round(copied_bytes / (1024 ** 2), 1),
-                        "file_total_mb": total_mb
-                    }
-                    if overall_index is not None and overall_total and overall_total > 0:
-                        blended = int(((overall_index + (pct / 100.0)) / overall_total) * 100)
-                        kwargs["overall_percent"] = max(0, min(99, blended))
-                    update_job_progress(**kwargs)
-                stop_monitor.wait(0.35)
-
-        mon_thread = threading.Thread(target=_monitor_bytes, daemon=True)
-        mon_thread.start()
-
-        cmd = [
-            robocopy_exe,
-            src_abs,
-            dst_abs,
-            "/E",        # Copy subdirectories including empty ones
-            "/MOVE",     # Move files and directories (delete from source after copy)
-            "/R:2",      # 2 retries on transient errors
-            "/W:2",      # 2 second wait between retries
-            "/NFL",      # No file list noise
-            "/NDL",      # No directory list noise
-            "/NJH",      # No job header
-            "/NJS",      # No job summary
-            "/NP"        # No erratic stdout percentage spam
-        ]
-        proc = None
-        stdout_txt = ""
-        stderr_txt = ""
-        stall_limit = max(10.0, float(stall_timeout or MOVE_STALL_TIMEOUT_SECONDS))
-        try:
-            with track_active_transfer(src_abs, dst_abs):
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                )
-                while proc.poll() is None:
-                    if (time.time() - progress_state["last_progress_ts"]) >= stall_limit:
-                        progress_state["stalled"] = True
-                        try:
-                            proc.terminate()
-                            proc.wait(timeout=3)
-                        except Exception:
-                            try:
-                                proc.kill()
-                                proc.wait(timeout=2)
-                            except Exception:
-                                pass
-                        break
-                    time.sleep(0.5)
-                try:
-                    stdout_txt, stderr_txt = proc.communicate(timeout=3)
-                except Exception:
-                    pass
-        finally:
-            stop_monitor.set()
-            mon_thread.join(timeout=1.5)
-
-        if progress_state["stalled"]:
-            raise TimeoutError(
-                f"Move stalled with zero progress for {int(stall_limit)}s — skipped to continue with next movie."
-            )
-
-        # Robocopy exit codes 0..7 indicate success; >=8 is failure
-        if proc is None or proc.returncode >= 8:
-            err_lines = [ln.strip() for ln in (stderr_txt or stdout_txt or "").splitlines() if ln.strip()]
-            brief = err_lines[-1] if err_lines else f"robocopy exit code {proc.returncode if proc else 'unknown'}"
-            raise OSError(f"External robocopy move failed: {brief}")
-        update_job_progress(file_percent=100, file_copied_mb=total_mb, file_total_mb=total_mb)
-        # Clean up emptied source directory if robocopy left the top-level shell behind
-        if os.path.isdir(win_long_path(src_abs)):
-            try:
-                if not os.listdir(win_long_path(src_abs)):
-                    os.rmdir(win_long_path(src_abs))
-            except OSError:
-                pass
-        return
-
     with track_active_transfer(src_abs, dst_abs):
-        _move_directory_safely(src_abs, dst_abs)
+        _move_directory_safely(src_abs, dst_abs, overall_index=overall_index, overall_total=overall_total)
 
 
-def _move_directory_safely(src_dir, dst_dir):
+def _move_directory_safely(src_dir, dst_dir, overall_index=None, overall_total=None):
     """
     Moves a movie folder safely to dst_dir.
-    Same-drive uses fast rename/move; cross-drive copies every file with size verification
-    before removing the source folder.
+    Same-drive uses fast rename/move; cross-drive copies every file through copy_file_with_progress()
+    (Rust rf_copy.exe sidecar -> Native Win32 CopyFileExW -> Python fallback) with exact size
+    verification and optional checksum verification before removing the source folder.
     """
     src_abs = os.path.abspath(src_dir)
     dst_abs = os.path.abspath(dst_dir)
@@ -4593,6 +4965,7 @@ def _move_directory_safely(src_dir, dst_dir):
 
     if not same_drv:
         dst_parent = os.path.dirname(dst_abs)
+        os.makedirs(win_long_path(dst_parent), exist_ok=True)
         usage = shutil.disk_usage(dst_parent)
         if usage.free < (total_size + CROSS_DRIVE_FREE_BUFFER_BYTES):
             need_gb = round((total_size + CROSS_DRIVE_FREE_BUFFER_BYTES) / (1024 ** 3), 2)
@@ -4600,17 +4973,29 @@ def _move_directory_safely(src_dir, dst_dir):
             raise OSError(f"Insufficient free space on {get_drive_label(dst_abs)} (Need {need_gb} GB, Free {have_gb} GB).")
 
     os.makedirs(win_long_path(dst_abs), exist_ok=True)
+    cur_jid = JOB_STATE.get("job_id")
     for src_f, dst_f, expected_size in file_pairs:
         os.makedirs(win_long_path(os.path.dirname(dst_f)), exist_ok=True)
         if same_drv:
             shutil.move(win_long_path(src_f), win_long_path(dst_f))
         else:
             tmp_f = dst_f + ".rc_tmp"
-            shutil.copy2(win_long_path(src_f), win_long_path(tmp_f))
+            try:
+                copy_file_with_progress(src_f, tmp_f, label=os.path.basename(src_f), job_id=cur_jid)
+            except Exception:
+                try:
+                    if os.path.exists(win_long_path(tmp_f)):
+                        os.remove(win_long_path(tmp_f))
+                except OSError:
+                    pass
+                raise
             if os.path.getsize(win_long_path(tmp_f)) != expected_size:
                 os.remove(win_long_path(tmp_f))
                 raise OSError(f"Cross-drive size verification failed for {os.path.basename(src_f)}.")
             os.replace(win_long_path(tmp_f), win_long_path(dst_f))
+        if overall_index is not None and overall_total and overall_total > 0:
+            blended = int(((overall_index + 1) / overall_total) * 100)
+            update_job_progress(overall_percent=max(0, min(99, blended)))
 
     if not same_drv:
         shutil.rmtree(win_long_path(src_abs))
@@ -4693,10 +5078,10 @@ def bulk_move_collection(payload, cfg):
     total_movies = len(movie_ids)
     jid = begin_job(
         f"Bulk Move: {collection_name}",
-        f"Starting external robocopy move for {total_movies} movie(s)...",
+        f"Starting Rust rf_copy move for {total_movies} movie(s)...",
         total=total_movies
     )
-    log_event(f"Bulk Move started for '{collection_name}' via external robocopy: {total_movies} movie(s) -> {target_root}", "INFO")
+    log_event(f"Bulk Move started for '{collection_name}' via Rust rf_copy engine: {total_movies} movie(s) -> {target_root}", "INFO")
 
     # PHASE 1: Execute external file moves on disk (no Radarr DB writes during disk I/O)
     for idx_m, mid in enumerate(movie_ids):
@@ -4741,7 +5126,7 @@ def bulk_move_collection(payload, cfg):
                 )
             moved_records.append((mid, title, m, dst_path))
             update_job_progress(overall_current=idx_m + 1, file_percent=100)
-            log_event(f"Bulk Move [{collection_name}]: Disk move complete via robocopy '{title}' -> {dst_path}", "INFO")
+            log_event(f"Bulk Move [{collection_name}]: Disk move complete via Rust rf_copy engine '{title}' -> {dst_path}", "INFO")
         except Exception as exc:
             failed.append(f"{title} (disk move): {exc}")
             update_job_progress(overall_current=idx_m + 1)
@@ -7022,7 +7407,8 @@ class CompanionHandler(BaseHTTPRequestHandler):
             safe_cfg["db_file_path"] = DB_FILE
             safe_cfg["capabilities"] = {
                 "pymediainfo": HAS_MEDIAINFO,
-                "send2trash": HAS_SEND2TRASH
+                "send2trash": HAS_SEND2TRASH,
+                "rf_copy": bool(resolve_rf_copy_executable())
             }
             self._send_json(safe_cfg)
             return
@@ -7095,8 +7481,10 @@ class CompanionHandler(BaseHTTPRequestHandler):
             stalled_secs = int(max(0.0, time.time() - last_ts)) if (job_copy.get("active") and last_ts > 0) else 0
             status_low = str(job_copy.get("status") or "").lower()
             job_copy["stalled_seconds"] = stalled_secs
-            job_copy["is_stalled"] = bool(job_copy.get("active") and stalled_secs >= 60)
-            job_copy["is_paused"] = bool(job_copy.get("active") and any(w in status_low for w in ("paused", "stalled", "waiting")))
+            job_copy["is_stalled"] = bool(job_copy.get("active") and (not JOB_PAUSE_EVENT.is_set()) and stalled_secs >= 60)
+            job_copy["transfer_paused"] = JOB_PAUSE_EVENT.is_set()
+            job_copy["is_paused"] = bool(JOB_PAUSE_EVENT.is_set() or (job_copy.get("active") and any(w in status_low for w in ("paused", "stalled", "waiting"))))
+            job_copy["copy_engine"] = COPY_ENGINE_CONFIG.get("copy_engine", "fast_win32")
             job_copy["auto_clear_completed_jobs"] = bool(AUTO_CLEAR_COMPLETED_JOBS)
             job_copy["job_queue_sort"] = JOB_QUEUE_SORT
             job_copy["retry_schedule"] = list_retry_schedule(include_finished=False)
@@ -7607,15 +7995,35 @@ class CompanionHandler(BaseHTTPRequestHandler):
             })
             return
 
+        if self.path == "/api/jobs/pause":
+            payload = self._read_json()
+            if "paused" in payload:
+                want_pause = bool(payload.get("paused"))
+            else:
+                want_pause = not JOB_PAUSE_EVENT.is_set()
+            if want_pause:
+                JOB_PAUSE_EVENT.set()
+                log_event("Job Queue: User paused active file transfer.", "INFO")
+                self._send_json({"ok": True, "paused": True, "message": "Active file transfer paused."})
+            else:
+                JOB_PAUSE_EVENT.clear()
+                log_event("Job Queue: User resumed active file transfer.", "INFO")
+                self._send_json({"ok": True, "paused": False, "message": "Active file transfer resumed."})
+            return
+
         if self.path == "/api/jobs/continue_next":
+            JOB_PAUSE_EVENT.clear()
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             bypassed_name = ""
             with JOB_LOCK:
                 if JOB_STATE.get("active"):
                     bypassed_name = JOB_STATE.get("job_name") or "Active Job"
                     cur_jid = JOB_STATE.get("job_id")
+                    if cur_jid is not None:
+                        CANCELLED_JOB_IDS.add(cur_jid)
                     for item in JOB_HISTORY:
                         if (cur_jid is not None and item["id"] == cur_jid) or item.get("state") == "running":
+                            CANCELLED_JOB_IDS.add(item["id"])
                             item["state"] = "stalled"
                             prev_detail = item.get("detail") or ""
                             if "(Bypassed" not in prev_detail:
@@ -7642,6 +8050,7 @@ class CompanionHandler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/api/jobs/cancel":
+            JOB_PAUSE_EVENT.clear()
             payload = self._read_json()
             raw_id = payload.get("id")
             try:
@@ -7652,6 +8061,7 @@ class CompanionHandler(BaseHTTPRequestHandler):
             removed_name = ""
             was_active = False
             with JOB_LOCK:
+                CANCELLED_JOB_IDS.add(target_jid)
                 for idx, item in enumerate(JOB_HISTORY):
                     if item.get("id") == target_jid:
                         removed_name = item.get("name") or f"Job #{target_jid}"

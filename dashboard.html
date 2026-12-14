@@ -730,7 +730,7 @@
             <span class="brand-logo" aria-hidden="true">R</span>
             <div>
                 <span class="brand-text">Radarr</span>
-                <span class="brand-sub">Companion v2.0.2</span>
+                <span class="brand-sub">Companion v2.0.3</span>
             </div>
         </div>
         <nav class="sidebar-nav" aria-label="Primary sections">
@@ -992,6 +992,35 @@
                     </div>
                 </div>
             </div>
+        </div>
+
+        <div style="margin-top:14px; padding-top:12px; border-top:1px solid var(--border);">
+            <h4 style="margin:0 0 8px 0; font-size:13px; color:var(--accent);">Fast Copy Engine (RustyFiles-Inspired)</h4>
+            <p style="font-size:12px; color:var(--muted); margin:0 0 10px 0;">
+                Uses native 64-bit Windows <code>CopyFileExW</code> with unbuffered I/O (<code>COPY_FILE_NO_BUFFERING</code> for files &ge; 64 MB) to maximise sequential drive throughput with live MB/s + ETA, Pause/Resume, speed capping, and optional SHA-256 verification.
+            </p>
+            <div class="grid-2">
+                <div>
+                    <label class="field-label" for="copyEngineSelect">Cross-Drive Transfer Engine</label>
+                    <div class="input-row">
+                        <select id="copyEngineSelect">
+                            <option value="rf_copy">Rust Sidecar (rf_copy.exe — Pipelined Double-Buffered I/O, Recommended)</option>
+                            <option value="fast_win32">Native Win32 Fast Copy (Unbuffered CopyFileExW Fallback)</option>
+                            <option value="python">Standard Python 8 MiB Buffered Copy</option>
+                        </select>
+                    </div>
+                </div>
+                <div>
+                    <label class="field-label" for="copySpeedLimitMbs">Transfer Speed Cap in MB/s (0 = Unlimited)</label>
+                    <div class="input-row">
+                        <input type="number" id="copySpeedLimitMbs" min="0" max="5000" value="0">
+                    </div>
+                </div>
+            </div>
+            <label class="check-label" for="verifyCopiedFilesToggle" style="margin-bottom:0;">
+                <input type="checkbox" id="verifyCopiedFilesToggle">
+                <span>Verify cross-drive copies with SHA-256 checksum before removing source file (slower, extra safety)</span>
+            </label>
         </div>
         <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-top:16px; padding-top:14px; border-top:1px solid var(--border);">
             <output id="settingsStatus" class="status-output" aria-live="polite"></output>
@@ -1493,6 +1522,7 @@
                 <input type="checkbox" id="autoClearJobsToggle">
                 <span>Auto-clear completed</span>
             </label>
+            <button type="button" class="btn-secondary btn-sm" id="pauseResumeJobBtn" style="display:none;" title="Pause or resume the active cross-drive file copy">Pause Copy</button>
             <button type="button" class="btn-amber btn-sm" id="continueOtherJobsBtn" style="display:none;" title="Bypass a stalled or paused active job and immediately continue with other queued jobs">Continue With Other Jobs</button>
             <button type="button" class="btn-secondary btn-sm" id="jobQueueSortBtn" title="Switch Job Queue order between Newest First and Oldest First">Newest First &#x2193;</button>
             <button type="button" class="btn-secondary btn-sm" id="refreshJobQueueBtn">Refresh</button>
@@ -1667,6 +1697,19 @@
         updateQueueBadgesFromClient();
     }
 
+    async function togglePauseActiveTransfer() {
+        try {
+            const res = await fetch("/api/jobs/pause", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({})
+            });
+            await res.json();
+            await fetchJobStatusNow();
+            refreshLogs();
+        } catch (_) {}
+    }
+
     async function cancelJobFromQueue(jobId, isRunning) {
         try {
             await fetch("/api/jobs/cancel", {
@@ -1748,11 +1791,17 @@
 
         // Show stalled/paused bypass controls when a job is active, stalled, or paused
         const contBtn = document.getElementById("continueOtherJobsBtn");
+        const pauseBtn = document.getElementById("pauseResumeJobBtn");
         const stallBox = document.getElementById("stalledJobNotice");
         const stallTxt = document.getElementById("stalledJobNoticeText");
         const hasActiveOrBlocked = Boolean(active || actionQueueRunning);
         if (contBtn) {
             contBtn.style.display = hasActiveOrBlocked ? "inline-block" : "none";
+        }
+        if (pauseBtn) {
+            pauseBtn.style.display = active ? "inline-block" : "none";
+            pauseBtn.innerText = state.transfer_paused ? "Resume Copy" : "Pause Copy";
+            pauseBtn.className = state.transfer_paused ? "btn-green btn-sm" : "btn-secondary btn-sm";
         }
         if (stallBox && stallTxt) {
             if (state.is_stalled || state.is_paused) {
@@ -2010,7 +2059,7 @@
 
     function openJobQueueModal() {
         openDialog("jobQueueModal");
-        fetchJobStatusNow();
+        startJobStatusPolling();
     }
 
     async function clearCompletedJobs() {
@@ -2019,17 +2068,15 @@
     }
 
     function startJobStatusPolling() {
+        fetchJobStatusNow();
         if (jobPollTimer) return;
-        jobPollTimer = setInterval(async () => {
-            try {
-                const res = await fetch("/api/job_status");
-                const st = await res.json();
-                renderJobProgressUI(st);
-            } catch (_) {}
-        }, 600);
+        jobPollTimer = setInterval(fetchJobStatusNow, 500);
     }
 
-    function stopJobStatusPolling() {
+    function stopJobStatusPolling(force = false) {
+        if (!force && actionQueueRunning) return;
+        const dlg = document.getElementById("jobQueueModal");
+        if (!force && dlg && dlg.open) return;
         if (jobPollTimer) {
             clearInterval(jobPollTimer);
             jobPollTimer = null;
@@ -2196,6 +2243,12 @@
         document.getElementById("torrentClientType").value = appConfig.torrent_client_type;
         document.getElementById("torrentClientUrl").value = appConfig.torrent_client_url;
         document.getElementById("torrentClientUsername").value = appConfig.torrent_client_username;
+        appConfig.copy_engine = data.copy_engine || "rf_copy";
+        appConfig.copy_speed_limit_mbs = parseInt(data.copy_speed_limit_mbs || 0, 10) || 0;
+        appConfig.verify_copied_files = Boolean(data.verify_copied_files);
+        document.getElementById("copyEngineSelect").value = appConfig.copy_engine;
+        document.getElementById("copySpeedLimitMbs").value = appConfig.copy_speed_limit_mbs;
+        document.getElementById("verifyCopiedFilesToggle").checked = appConfig.verify_copied_files;
         document.getElementById("torrentClientPassword").placeholder = data.has_torrent_password
             ? "Encrypted & Saved (leave blank to keep)"
             : "Optional password (leave blank to keep saved)";
@@ -2713,6 +2766,9 @@
         appConfig.torrent_client_type = document.getElementById("torrentClientType").value || "none";
         appConfig.torrent_client_url = document.getElementById("torrentClientUrl").value.trim();
         appConfig.torrent_client_username = document.getElementById("torrentClientUsername").value.trim();
+        appConfig.copy_engine = document.getElementById("copyEngineSelect").value || "rf_copy";
+        appConfig.copy_speed_limit_mbs = Math.max(0, parseInt(document.getElementById("copySpeedLimitMbs").value, 10) || 0);
+        appConfig.verify_copied_files = document.getElementById("verifyCopiedFilesToggle").checked;
         const apiKeyVal = document.getElementById("radarrApiKey").value.trim();
         const torrentPassVal = document.getElementById("torrentClientPassword").value.trim();
 
@@ -5551,8 +5607,10 @@
             }
         });
 
+        document.getElementById("jobQueueModal").addEventListener("close", () => stopJobStatusPolling(false));
         document.getElementById("jobQueueSortBtn").addEventListener("click", toggleJobQueueSort);
         document.getElementById("autoClearJobsToggle").addEventListener("change", toggleAutoClearJobs);
+        document.getElementById("pauseResumeJobBtn").addEventListener("click", togglePauseActiveTransfer);
         document.getElementById("continueOtherJobsBtn").addEventListener("click", () => continueWithOtherJobs(null));
         document.getElementById("stalledContinueBtn").addEventListener("click", () => continueWithOtherJobs(null));
         document.getElementById("jobQueueList").addEventListener("click", (e) => {
