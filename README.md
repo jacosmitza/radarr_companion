@@ -21,6 +21,7 @@ Managing a large Radarr movie library spread across multiple internal and extern
 - **Selective Enable / Ignore Toggle:** Ignore special folders (e.g. *Waiting For*, *Missing*, *Downloading*) so they are skipped during scans and suppressed from offline alerts without removing them from your list.
 - **Missing-on-Online-Drive Recovery:** Distinguishes between disconnected external drives and deleted folders on online drives, prompting you to recreate or ignore them.
 - **Live Drive Storage Dock:** Compact SVG pie charts showing live used/free space across all mounted drives.
+- **Automatic Periodic Disk Scan (Default: 5 min):** Background `rc_auto_scan` scheduler periodically scans all online drives every `X` minutes (configurable `1–1440` min in **Settings**, shown via the `Auto-Scan` status badge). Yields cleanly when local jobs, transfers, HDD defrag, Radarr file moves, or Sonarr Companion disk operations are active. Manual scans reset the countdown, and open browser tabs auto-load updated reports via `/api/scan_results`.
 
 ### 2. Smart Duplicate Elimination & Radarr DB Relocation
 - Matches duplicates across all online drives using Radarr's TMDB IDs, established folder paths, title/year, and alternate titles.
@@ -46,6 +47,8 @@ Managing a large Radarr movie library spread across multiple internal and extern
 ### 6. Live Job Queue & Active-Job Shutdown Guard
 - Unified FIFO action queue with `Queued` button states, live overall & per-file progress bars, and full activity history.
 - **Corruption-Safe Session Guard:** Launching a second instance checks whether the existing session on port `8085` has active running jobs. If a job is in progress, it refuses silent termination (HTTP `409`) and prompts you to **Wait safely for completion (Recommended)**, **Force Close**, or **Cancel & keep existing**. Idle old sessions are replaced gracefully and open dashboard tabs auto-refresh.
+- **Windows System Tray & Smart Tab Reuse:** On launch (and when minimised), the console log window hides to the Windows Notification Area with an amber **`R`** tray icon (`Open Dashboard`, `Show/Hide Log Window`, `Exit Radarr Companion`). Restarts focus and refresh your existing browser tab via `BroadcastChannel` + `visibilitychange` instead of spawning duplicates.
+- **Modern Dark Web UI:** Enforces `color-scheme: dark`, `scrollbar-gutter: stable`, `tabular-nums`, keyboard `:focus-visible` outlines, skip navigation link, `aria-current="page"`, native `<dialog closedby="...">` modals, `prefers-reduced-motion`, and defensive HTTP security headers (`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`).
 
 ---
 
@@ -79,13 +82,13 @@ Managing a large Radarr movie library spread across multiple internal and extern
 pip install pyinstaller
 pyinstaller --clean --noconfirm RadarrCompanion.spec
 ```
-> **Note:** Never commit your local `config.json`, `radarr_companion.log`, or third-party Sysinternals binaries (`Contig64.exe`). All are excluded by `.gitignore`.
+> **Note:** `RadarrCompanion.spec` disables UPX (`upx=False`) and embeds PE version metadata (`version_info.txt`) for cleaner Windows AV/EDR behaviour. Never commit your local `config.json`, `radarr_companion.log`, or third-party Sysinternals binaries (`Contig64.exe`). All are excluded by `.gitignore`.
 
 ---
 
 ## Version History
 
-- **v2.0.3 (2026-12-15)** — Replaced all `robocopy.exe` instances with a native **Rust `rf_copy.exe` sidecar** (concurrent double-buffered reader/writer threads + NTFS pre-allocation, inspired by `gelenmedya/rustyfiles` under MIT, built via GitHub Actions `Build rf_copy Windows Sidecar`) with seamless automatic fallback to **Native Win32 unbuffered `CopyFileExW`** and Python 8 MiB chunked copy; added live **MB/s + ETA**, **Pause / Resume**, optional **Speed Cap (MB/s)**, optional **checksum verification**, and fixed Job Queue 500ms continuous polling & Duplicate Swap `begin_job()` tracking.
+- **v2.0.3 (2026-12-22)** — Added **Automatic Periodic Disk Scan** (default 5 min, configurable `1–1440` min in Settings with `#autoScanBadge`, busy-state yielding, and live `/api/scan_results` refresh), **Windows Notification Area (System Tray)** integration with auto-hide console log window, **smart browser tab reuse & focus**, and modern web best practices (`color-scheme: dark`, `scrollbar-gutter: stable`, `tabular-nums`, native `<dialog closedby>`, `prefers-reduced-motion`, and defensive HTTP headers). Replaced all `robocopy.exe` instances with a native **Rust `rf_copy.exe` sidecar** (concurrent double-buffered reader/writer threads + NTFS pre-allocation, inspired by `gelenmedya/rustyfiles` under MIT, built via GitHub Actions `Build rf_copy Windows Sidecar`) with seamless automatic fallback to **Native Win32 unbuffered `CopyFileExW`** and Python 8 MiB chunked copy; added live **MB/s + ETA**, **Pause / Resume**, optional **Speed Cap (MB/s)**, optional **checksum verification**, and fixed Job Queue 500ms continuous polling & Duplicate Swap `begin_job()` tracking.
 - **v2.0.2 (2026-12-09)** — Fixed Radarr Movies-view Custom Filter import (`type: "movieIndex"`) with automatic tag & language ID resolution and full native condition evaluation (`genres`, `studio`, `sizeOnDisk`, `certification`, `originalLanguage`, etc.); added Routing Flows **Delete** / **Delete All Custom Rules** controls; added Job Queue stalled/paused **Continue With Other Jobs**, **Run Now**, and per-job **Cancel** buttons; added a **60-second zero-progress stall watchdog** to `robocopy.exe` folder moves so stuck moves skip cleanly to the next movie while active transfers never time out.
 - **v2.0.1 (2026-12-02)** — Added **Locked Movie Approve Chain + SQLite Retry Schedule**, **Library → Import Folder 5-second auto-move & full-frame dialog**, **Empty / No-Video Movie Folder Pruning**, **Job Queue Oldest/Newest sort & Auto-clear completed option**, **Non-blocking `GetDriveTypeW` Folder Browser**, sample-clip exclusion in Stranded Intake, persisted Collections preset parent folder (with defensive config merging), and Skip 0 KB / ignored-folder guards in Collections Bulk Move.
 - **v2.0 (2026-11-27)** — Major architecture & workflow milestone:

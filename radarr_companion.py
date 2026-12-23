@@ -1,5 +1,5 @@
 # Author: Jaco Smit & Google Gemini
-# Date: 2026-11-23
+# Date: 2026-12-22
 
 """
 Radarr Companion — Multi-Drive Movie Organiser, Smart Duplicate Eliminator & Auto-Renamer
@@ -19,6 +19,7 @@ Security & Network Transparency:
 
 import subprocess
 import sys
+import tempfile
 
 
 # --- AUTOMATED DEPENDENCY BOOTSTRAPPER ---
@@ -43,6 +44,7 @@ def ensure_package(import_name, pip_name=None):
 HAS_MEDIAINFO = ensure_package("pymediainfo")
 HAS_SEND2TRASH = ensure_package("send2trash")
 
+import atexit
 import base64
 import ctypes
 import hashlib
@@ -103,6 +105,7 @@ PEER_SCAN_MUTEX_NAME = "Local\\ArrCompanion_DiskScan_Mutex"
 SERVER_INSTANCE_ID = f"{os.getpid()}-{int(time.time() * 1000)}"
 ACTIVE_HTTP_SERVER = None
 CLIENT_CONNECTED_EVENT = threading.Event()
+_LAST_CLIENT_POLL_TS = 0.0
 DB_LOCK = threading.Lock()
 DB_INITIALISED = False
 
@@ -176,7 +179,13 @@ DEFAULT_CONFIG = {
     "job_queue_sort": "newest",  # "newest" or "oldest"
     "copy_engine": "rf_copy",  # "rf_copy" (Rust rf_copy.exe sidecar, auto-fallback to fast_win32), "fast_win32", or "python"
     "copy_speed_limit_mbs": 0,  # Optional transfer speed cap in MB/s (0 = unlimited)
-    "verify_copied_files": False  # Optional SHA-256 verification before removing source after cross-drive copy
+    "verify_copied_files": False,  # Optional SHA-256 verification before removing source after cross-drive copy
+    "post_move_auto_contig": True,  # Non-blocking post-move fragment check (>2 frags, >=500 MiB) + auto-Contig on spinning HDDs
+    "wait_for_peer_disk_ops": True,  # Cooperate with Sonarr Companion: yield on overlapping drives & show peer status
+    "wait_for_radarr_jobs": True,  # Yield file moves & HDD defrag while Radarr is running move/rename/import jobs
+    "auto_scan_enabled": True,  # Automatically scan all online drives every X minutes
+    "auto_scan_interval_minutes": 5,  # Default 5 minutes (1..1440)
+    "defrag_x_last_runs": {}  # Per-drive epoch timestamps for 7-day automatic defrag /X cooldown
 }
 
 LOG_LOCK = threading.Lock()
@@ -189,14 +198,40 @@ JOB_SEQ = 0
 JOB_HISTORY = []  # Most recent first, capped at 100 entries
 CANCELLED_JOB_IDS = set()
 JOB_PAUSE_EVENT = threading.Event()  # Set when user pauses active transfer
+
+
+def is_job_cancelled(job_id):
+    """Thread-safe check returning True if the given job_id has been cancelled by the user."""
+    if job_id is None:
+        return False
+    with JOB_LOCK:
+        return job_id in CANCELLED_JOB_IDS
 COPY_ENGINE_CONFIG = {
     "copy_engine": "rf_copy",
     "copy_speed_limit_mbs": 0,
-    "verify_copied_files": False
+    "verify_copied_files": False,
+    "post_move_auto_contig": True,
+    "wait_for_peer_disk_ops": True,
+    "wait_for_radarr_jobs": True
 }
 AUTO_CLEAR_COMPLETED_JOBS = False
 JOB_QUEUE_SORT = "newest"
+AUTO_SCAN_CONFIG = {"enabled": True, "interval_minutes": 5}
+SCAN_EXEC_LOCK = threading.Lock()
+LAST_SCAN_LOCK = threading.Lock()
+LAST_SCAN_SEQ = 0
+LAST_SCAN_AT = ""
+LAST_SCAN_COMPLETED_TS = 0.0
+LAST_SCAN_REPORT = None
 RETRY_SCHEDULER_LOCK = threading.Lock()
+
+
+def clamp_auto_scan_minutes(val):
+    try:
+        iv = int(val)
+    except (TypeError, ValueError):
+        return 5
+    return max(1, min(1440, iv))
 ACTIVE_TRANSFER_LOCK = threading.Lock()
 ACTIVE_TRANSFER_PATHS = {}  # normcase(abspath) -> refcount of active moves/copies
 
@@ -355,21 +390,509 @@ if os.name == "nt":
         _WIN_MUTEX_API_READY = False
 
 
-def get_local_scan_status_payload():
-    """Returns a thread-safe snapshot of this app's local disk scan state for peer IPC."""
-    with LOCAL_SCAN_LOCK:
-        return {
-            "app": APP_NAME,
+LOCAL_DISK_OP_LOCK = threading.Lock()
+LOCAL_DISK_OP_STATE = {
+    "active": False,
+    "operation": "",
+    "drives": [],
+    "detail": "",
+    "progress": 0,
+    "started_at": 0.0,
+    "updated_at": 0.0,
+}
+_PEER_DISK_CACHE_LOCK = threading.Lock()
+_PEER_DISK_CACHE = {"ts": 0.0, "data": None}
+PEER_LOCK_STALE_SECONDS = 35.0
+PEER_APP_SLUG = "sonarr_companion"
+SELF_APP_SLUG = "radarr_companion"
+
+
+def _get_shared_disk_lock_dir():
+    """Returns the local-first shared IPC directory used by Radarr Companion & Sonarr Companion."""
+    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    lock_dir = os.path.join(base, "ArrCompanion", "disk_locks")
+    try:
+        os.makedirs(lock_dir, exist_ok=True)
+    except OSError:
+        lock_dir = os.path.join(tempfile.gettempdir(), "ArrCompanion", "disk_locks")
+        os.makedirs(lock_dir, exist_ok=True)
+    return lock_dir
+
+
+def _normalise_drive_list(drives):
+    out = []
+    seen = set()
+    for d in (drives or []):
+        s = str(d or "").strip()
+        if not s:
+            continue
+        drv, _ = os.path.splitdrive(s)
+        cand = (drv or s[:2]).upper()
+        if len(cand) == 2 and cand[0].isalpha() and cand[1] == ":":
+            if cand not in seen:
+                seen.add(cand)
+                out.append(cand)
+    return out
+
+
+def _write_self_disk_lock_file():
+    """Atomically writes this app's current disk activity state to the shared local lock folder."""
+    try:
+        lock_dir = _get_shared_disk_lock_dir()
+        target = os.path.join(lock_dir, f"{SELF_APP_SLUG}.json")
+        tmp = target + f".{os.getpid()}.tmp"
+        with LOCAL_DISK_OP_LOCK:
+            disk_snap = dict(LOCAL_DISK_OP_STATE)
+        with LOCAL_SCAN_LOCK:
+            scan_active = bool(LOCAL_SCAN_STATE.get("active"))
+            scan_status = str(LOCAL_SCAN_STATE.get("status") or "")
+            scan_pct = int(LOCAL_SCAN_STATE.get("progress") or 0)
+        busy = bool(disk_snap.get("active") or scan_active)
+        payload = {
+            "app": SELF_APP_SLUG,
+            "display_name": APP_NAME,
             "version": APP_VERSION,
             "pid": os.getpid(),
             "port": HTTP_PORT,
-            "scan_active": bool(LOCAL_SCAN_STATE.get("active")),
-            "waiting_for_peer": bool(LOCAL_SCAN_STATE.get("waiting_for_peer")),
-            "scan_job_id": LOCAL_SCAN_STATE.get("job_id"),
-            "scan_status": str(LOCAL_SCAN_STATE.get("status") or "Idle"),
-            "scan_progress": int(LOCAL_SCAN_STATE.get("progress") or 0),
-            "scan_started_at": float(LOCAL_SCAN_STATE.get("started_at") or 0.0),
+            "busy": busy,
+            "scan_active": scan_active,
+            "operation": disk_snap.get("operation") or ("scan" if scan_active else ""),
+            "drives": list(disk_snap.get("drives") or []),
+            "detail": disk_snap.get("detail") or (scan_status if scan_active else ""),
+            "progress": int(disk_snap.get("progress") or (scan_pct if scan_active else 0)),
+            "started_at": float(disk_snap.get("started_at") or 0.0),
+            "updated_at": time.time(),
         }
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        os.replace(tmp, target)
+    except Exception:
+        pass
+
+
+def update_peer_disk_op(detail=None, progress=None, drives=None):
+    """Refreshes the live heartbeat and progress for the current cross-app disk operation lock."""
+    with LOCAL_DISK_OP_LOCK:
+        if not LOCAL_DISK_OP_STATE.get("active"):
+            return
+        if detail is not None:
+            LOCAL_DISK_OP_STATE["detail"] = str(detail)
+        if progress is not None:
+            LOCAL_DISK_OP_STATE["progress"] = max(0, min(100, int(progress)))
+        if drives is not None:
+            LOCAL_DISK_OP_STATE["drives"] = _normalise_drive_list(drives)
+        LOCAL_DISK_OP_STATE["updated_at"] = time.time()
+    _write_self_disk_lock_file()
+
+
+class _PeerDiskOpContext:
+    """Context manager advertising heavy disk I/O (copy, contig, defrag_x) to Sonarr Companion."""
+    def __init__(self, operation, drives, detail=""):
+        self.operation = str(operation or "disk_op")
+        self.drives = _normalise_drive_list(drives)
+        self.detail = str(detail or "")
+        self._prev = None
+
+    def __enter__(self):
+        now = time.time()
+        with LOCAL_DISK_OP_LOCK:
+            self._prev = dict(LOCAL_DISK_OP_STATE)
+            LOCAL_DISK_OP_STATE.update({
+                "active": True,
+                "operation": self.operation,
+                "drives": list(self.drives),
+                "detail": self.detail,
+                "progress": 0,
+                "started_at": now,
+                "updated_at": now,
+            })
+        _write_self_disk_lock_file()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        with LOCAL_DISK_OP_LOCK:
+            if self._prev and self._prev.get("active"):
+                LOCAL_DISK_OP_STATE.update(self._prev)
+                LOCAL_DISK_OP_STATE["updated_at"] = time.time()
+            else:
+                LOCAL_DISK_OP_STATE.update({
+                    "active": False,
+                    "operation": "",
+                    "drives": [],
+                    "detail": "",
+                    "progress": 0,
+                    "started_at": 0.0,
+                    "updated_at": time.time(),
+                })
+        _write_self_disk_lock_file()
+        notify_peer_scan_event("disk_op_done")
+        return False
+
+
+def track_peer_disk_op(operation, drives, detail=""):
+    return _PeerDiskOpContext(operation, drives, detail=detail)
+
+
+def _is_pid_alive_windows(pid):
+    if not pid or int(pid) <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(int(pid), 0)
+            return True
+        except OSError:
+            return False
+    try:
+        SYNCHRONIZE = 0x00100000
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        h = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            return False
+        try:
+            code = wintypes.DWORD(0)
+            if ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return code.value == 259  # STILL_ACTIVE
+            return True
+        finally:
+            ctypes.windll.kernel32.CloseHandle(h)
+    except Exception:
+        return True
+
+
+def _read_peer_disk_lock_file():
+    """Reads Sonarr Companion's shared local disk lock file if fresh and its PID is alive."""
+    try:
+        lock_file = os.path.join(_get_shared_disk_lock_dir(), f"{PEER_APP_SLUG}.json")
+        if not os.path.isfile(lock_file):
+            return None
+        with open(lock_file, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return None
+        updated_at = float(data.get("updated_at") or 0.0)
+        if (time.time() - updated_at) > PEER_LOCK_STALE_SECONDS:
+            return None
+        pid = int(data.get("pid") or 0)
+        if pid and not _is_pid_alive_windows(pid):
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def query_peer_disk_status(peer_url=None, force=False):
+    """
+    Returns a unified status dict describing whether Sonarr Companion is online or busy with
+    heavy disk operations (copy, move, scan, contig, defrag_x). Combines shared local lockfile
+    with fast loopback HTTP polling (cached for 1.5s to keep dashboard polling instant).
+    """
+    now = time.time()
+    with _PEER_DISK_CACHE_LOCK:
+        if not force and _PEER_DISK_CACHE["data"] is not None and (now - _PEER_DISK_CACHE["ts"]) < 1.5:
+            return dict(_PEER_DISK_CACHE["data"])
+
+    result = {
+        "peer_name": PEER_APP_NAME,
+        "peer_port": PEER_PORT,
+        "peer_online": False,
+        "peer_busy": False,
+        "scan_active": False,
+        "operation": "",
+        "drives": [],
+        "detail": "",
+        "progress": 0,
+        "pid": 0,
+    }
+
+    lock_data = _read_peer_disk_lock_file()
+    if lock_data:
+        result["peer_online"] = True
+        result["peer_name"] = str(lock_data.get("display_name") or PEER_APP_NAME)
+        result["peer_port"] = int(lock_data.get("port") or PEER_PORT)
+        result["pid"] = int(lock_data.get("pid") or 0)
+        result["scan_active"] = bool(lock_data.get("scan_active"))
+        result["peer_busy"] = bool(lock_data.get("busy") or lock_data.get("scan_active"))
+        result["operation"] = str(lock_data.get("operation") or "")
+        result["drives"] = _normalise_drive_list(lock_data.get("drives") or [])
+        result["detail"] = str(lock_data.get("detail") or "")
+        result["progress"] = int(lock_data.get("progress") or 0)
+
+    # Supplement with fast loopback HTTP check if lockfile didn't already report busy
+    if not result["peer_busy"]:
+        http_peer = query_peer_scan_status(peer_url=peer_url, timeout=0.35)
+        if http_peer:
+            result["peer_online"] = True
+            result["peer_name"] = str(http_peer.get("app") or PEER_APP_NAME)
+            result["peer_port"] = int(http_peer.get("port") or PEER_PORT)
+            result["pid"] = int(http_peer.get("pid") or 0)
+            scan_act = bool(http_peer.get("scan_active"))
+            op_act = bool(http_peer.get("disk_op_active"))
+            result["scan_active"] = scan_act
+            result["peer_busy"] = bool(scan_act or op_act or http_peer.get("busy"))
+            if op_act:
+                result["operation"] = str(http_peer.get("disk_op_type") or "disk_op")
+                result["drives"] = _normalise_drive_list(http_peer.get("disk_op_drives") or [])
+                result["detail"] = str(http_peer.get("disk_op_detail") or "")
+                result["progress"] = int(http_peer.get("disk_op_progress") or 0)
+            elif scan_act:
+                result["operation"] = "scan"
+                result["detail"] = str(http_peer.get("scan_status") or "Scanning drives...")
+                result["progress"] = int(http_peer.get("scan_progress") or 0)
+
+    with _PEER_DISK_CACHE_LOCK:
+        _PEER_DISK_CACHE["ts"] = now
+        _PEER_DISK_CACHE["data"] = dict(result)
+    return result
+
+
+def wait_for_peer_drive_idle(target_drives, reason="Disk operation", job_id=None, max_wait_s=600, poll_interval=1.5):
+    """
+    Cooperates with Sonarr Companion: if Sonarr Companion is actively running a heavy disk
+    operation on any overlapping drive (or scanning), yields cleanly until it finishes so
+    spinning HDDs are never thrashed or fragmented by concurrent writes.
+    """
+    if not COPY_ENGINE_CONFIG.get("wait_for_peer_disk_ops", True):
+        return
+    wanted = set(_normalise_drive_list(target_drives))
+    if not wanted:
+        return
+    started_wait = time.time()
+    logged = False
+    while (time.time() - started_wait) < max_wait_s:
+        if job_id and is_job_cancelled(job_id):
+            raise InterruptedError(f"{reason} cancelled while waiting for {PEER_APP_NAME}")
+        peer = query_peer_disk_status(force=True)
+        if not peer.get("peer_busy"):
+            if logged:
+                log_event(f"Peer coordination: {peer.get('peer_name', PEER_APP_NAME)} finished disk work — resuming {reason}.", "INFO")
+            return
+        peer_drives = set(peer.get("drives") or [])
+        overlap = wanted.intersection(peer_drives) if peer_drives else wanted
+        if not overlap and not peer.get("scan_active"):
+            return
+        peer_name = peer.get("peer_name") or PEER_APP_NAME
+        op_label = peer.get("operation") or "disk operation"
+        drv_str = ", ".join(sorted(overlap)) if overlap else "shared drives"
+        detail = peer.get("detail") or op_label
+        msg = f"Waiting for {peer_name} ({op_label} on {drv_str}: {detail})..."
+        if not logged:
+            log_event(f"Peer coordination: deferring {reason} — {msg}", "INFO")
+            logged = True
+        if job_id:
+            update_job_progress(status=msg)
+        PEER_WAKE_EVENT.clear()
+        PEER_WAKE_EVENT.wait(timeout=poll_interval)
+
+
+_RADARR_ACTIVITY_CACHE_LOCK = threading.Lock()
+_RADARR_ACTIVITY_CACHE = {"ts": 0.0, "data": None}
+RADARR_MOVE_COMMANDS = {
+    "movemovie",
+    "renamefiles",
+    "renamemovie",
+    "manualimport",
+    "importapprovedmovie",
+}
+RADARR_DISK_COMMANDS = RADARR_MOVE_COMMANDS | {
+    "downloadedmoviesscan",
+    "refreshmovie",
+    "rescanmovie",
+    "housekeeping",
+    "backup",
+}
+
+
+def query_radarr_active_jobs(cfg=None, force=False):
+    """
+    Read-only poll of Radarr v3 (/api/v3/command + /api/v3/queue) to detect active or queued
+    file-moving, renaming, importing, or scanning jobs. Cached for 3 seconds so UI polling
+    never hammers Radarr.
+    """
+    now = time.time()
+    with _RADARR_ACTIVITY_CACHE_LOCK:
+        if not force and _RADARR_ACTIVITY_CACHE["data"] is not None and (now - _RADARR_ACTIVITY_CACHE["ts"]) < 3.0:
+            return dict(_RADARR_ACTIVITY_CACHE["data"])
+
+    result = {
+        "reachable": False,
+        "busy": False,
+        "moving": False,
+        "commands": [],
+        "importing_count": 0,
+        "active_movie_ids": [],
+        "summary": "",
+    }
+    if cfg is None:
+        cfg = load_config()
+    if not (cfg.get("radarr_url") and cfg.get("radarr_api_key")):
+        with _RADARR_ACTIVITY_CACHE_LOCK:
+            _RADARR_ACTIVITY_CACHE["ts"] = now
+            _RADARR_ACTIVITY_CACHE["data"] = dict(result)
+        return result
+
+    active_cmds = []
+    active_mids = set()
+    moving = False
+    busy = False
+    importing_count = 0
+
+    try:
+        _, raw_cmds = radarr_api_request(cfg, "/api/v3/command", method="GET", timeout=1.8)
+        result["reachable"] = True
+        for cmd in (raw_cmds or []):
+            if not isinstance(cmd, dict):
+                continue
+            status = str(cmd.get("status") or "").strip().lower()
+            if status not in ("started", "queued"):
+                continue
+            name = str(cmd.get("name") or cmd.get("commandName") or "").strip()
+            name_low = name.lower()
+            if name_low not in RADARR_DISK_COMMANDS:
+                continue
+            is_move = name_low in RADARR_MOVE_COMMANDS
+            if status == "started" or is_move:
+                busy = True
+            if is_move:
+                moving = True
+            body = cmd.get("body") if isinstance(cmd.get("body"), dict) else {}
+            mids = []
+            for k in ("movieIds", "movieId"):
+                val = body.get(k)
+                if isinstance(val, list):
+                    for x in val:
+                        if str(x).isdigit():
+                            mids.append(int(x))
+                            active_mids.add(int(x))
+                elif val is not None and str(val).isdigit():
+                    mids.append(int(val))
+                    active_mids.add(int(val))
+            active_cmds.append({
+                "id": cmd.get("id"),
+                "name": name,
+                "status": status,
+                "message": str(cmd.get("message") or "").strip(),
+                "is_move": is_move,
+                "movie_ids": mids,
+            })
+    except Exception:
+        with _RADARR_ACTIVITY_CACHE_LOCK:
+            _RADARR_ACTIVITY_CACHE["ts"] = now
+            _RADARR_ACTIVITY_CACHE["data"] = dict(result)
+        return result
+
+    # Also check active imports in Radarr's download queue
+    try:
+        _, q_data = radarr_api_request(cfg, "/api/v3/queue?pageSize=25&includeUnknownMovieItems=false", method="GET", timeout=1.8)
+        records = q_data.get("records") if isinstance(q_data, dict) else (q_data if isinstance(q_data, list) else [])
+        for rec in (records or []):
+            if not isinstance(rec, dict):
+                continue
+            tds = str(rec.get("trackedDownloadState") or "").strip().lower()
+            if tds in ("importing", "importpending"):
+                importing_count += 1
+                busy = True
+                moving = True
+                mid = rec.get("movieId")
+                if mid is not None and str(mid).isdigit():
+                    active_mids.add(int(mid))
+    except Exception:
+        pass
+
+    parts = []
+    if moving:
+        move_names = sorted({c["name"] for c in active_cmds if c["is_move"]})
+        if move_names:
+            parts.append(", ".join(move_names[:3]))
+        if importing_count > 0:
+            parts.append(f"Importing {importing_count} download(s)")
+    elif busy:
+        other_names = sorted({c["name"] for c in active_cmds})
+        if other_names:
+            parts.append(", ".join(other_names[:3]))
+
+    result.update({
+        "busy": busy,
+        "moving": moving,
+        "commands": active_cmds[:12],
+        "importing_count": importing_count,
+        "active_movie_ids": sorted(active_mids),
+        "summary": " • ".join(parts),
+    })
+
+    with _RADARR_ACTIVITY_CACHE_LOCK:
+        _RADARR_ACTIVITY_CACHE["ts"] = now
+        _RADARR_ACTIVITY_CACHE["data"] = dict(result)
+    return result
+
+
+def wait_for_radarr_idle(reason="Disk operation", movie_id=None, job_id=None, cfg=None, same_drive=False, include_scans=False, max_wait_s=180, poll_interval=2.0):
+    """
+    Yields cleanly when Radarr itself is running a real move/rename/import job (or targeting the
+    specific movie_id) so Radarr Companion never fights Radarr over locked files or spinning HDDs.
+    Instant same-drive moves (same_drive=True) only yield when Radarr targets that exact movie_id.
+    """
+    if not COPY_ENGINE_CONFIG.get("wait_for_radarr_jobs", True):
+        return
+    if cfg is None:
+        cfg = load_config()
+    if not (cfg.get("radarr_url") and cfg.get("radarr_api_key")):
+        return
+    started = time.time()
+    logged = False
+    target_mid = int(movie_id) if (movie_id is not None and str(movie_id).isdigit()) else None
+    while (time.time() - started) < max_wait_s:
+        if job_id and is_job_cancelled(job_id):
+            raise InterruptedError(f"{reason} cancelled while waiting for Radarr job to finish")
+        act = query_radarr_active_jobs(cfg=cfg, force=True)
+        targeted = target_mid is not None and target_mid in (act.get("active_movie_ids") or [])
+        if same_drive:
+            should_wait = targeted
+        else:
+            should_wait = bool(act.get("moving") or targeted or (include_scans and act.get("busy")))
+        if not should_wait:
+            if logged:
+                log_event(f"Radarr coordination: Radarr finished active job(s) — resuming {reason}.", "INFO")
+            return
+        elapsed_s = int(time.time() - started)
+        desc = act.get("summary") or "running file operation"
+        msg = f"Waiting for Radarr ({desc} — {elapsed_s}s)..."
+        if not logged:
+            log_event(f"Radarr coordination: deferring {reason} — {msg}", "INFO")
+            logged = True
+        if job_id:
+            update_job_progress(status=msg)
+        time.sleep(poll_interval)
+    if logged:
+        log_event(f"Radarr coordination: wait timeout ({int(max_wait_s)}s) reached for {reason} — proceeding.", "INFO")
+
+
+def get_local_scan_status_payload():
+    """Returns a thread-safe snapshot of this app's local disk scan & disk I/O state for peer IPC."""
+    with LOCAL_SCAN_LOCK:
+        scan_snap = dict(LOCAL_SCAN_STATE)
+    with LOCAL_DISK_OP_LOCK:
+        disk_snap = dict(LOCAL_DISK_OP_STATE)
+    scan_active = bool(scan_snap.get("active"))
+    disk_active = bool(disk_snap.get("active"))
+    return {
+        "app": APP_NAME,
+        "version": APP_VERSION,
+        "pid": os.getpid(),
+        "port": HTTP_PORT,
+        "busy": bool(scan_active or disk_active),
+        "scan_active": scan_active,
+        "waiting_for_peer": bool(scan_snap.get("waiting_for_peer")),
+        "scan_job_id": scan_snap.get("job_id"),
+        "scan_status": str(scan_snap.get("status") or "Idle"),
+        "scan_progress": int(scan_snap.get("progress") or 0),
+        "scan_started_at": float(scan_snap.get("started_at") or 0.0),
+        "disk_op_active": disk_active,
+        "disk_op_type": str(disk_snap.get("operation") or ""),
+        "disk_op_drives": list(disk_snap.get("drives") or []),
+        "disk_op_detail": str(disk_snap.get("detail") or ""),
+        "disk_op_progress": int(disk_snap.get("progress") or 0),
+        "disk_op_started_at": float(disk_snap.get("started_at") or 0.0),
+    }
 
 
 def query_peer_scan_status(peer_url=None, timeout=0.8):
@@ -942,13 +1465,19 @@ def _copy_file_rf_sidecar(rf_exe, src_path, dst_path, display_name, total_bytes,
                 speed_mbs = float(evt.get("speed_mbs") or 0.0)
                 eta_s = int(evt.get("eta_s") or 0)
                 phase = str(evt.get("phase") or "copy")
+                io_mode = str(evt.get("io_mode") or "").strip()
+                mode_tag = {
+                    "direct_io": "Rust Direct I/O",
+                    "same_disk_burst": "Rust 64MB Burst",
+                    "buffered": "Rust rf_copy",
+                }.get(io_mode, "Rust rf_copy")
                 if evt.get("paused") or phase == "paused":
-                    st_txt = f"Paused [Rust rf_copy] {display_name} ({copied_mb} / {total_mb} MB — {pct}%)"
+                    st_txt = f"Paused [{mode_tag}] {display_name} ({copied_mb} / {total_mb} MB — {pct}%)"
                 elif phase == "verify":
-                    st_txt = f"Verifying [Rust rf_copy] {display_name} ({pct}%)"
+                    st_txt = f"Verifying [{mode_tag}] {display_name} ({pct}%)"
                 else:
                     eta_str = f" • ETA {_format_eta_seconds(eta_s)}" if speed_mbs > 0.1 and eta_s > 0 else ""
-                    st_txt = f"Copying [Rust rf_copy] {display_name} ({copied_mb} / {total_mb} MB — {min(99, pct)}% @ {speed_mbs:.1f} MB/s{eta_str})"
+                    st_txt = f"Copying [{mode_tag}] {display_name} ({copied_mb} / {total_mb} MB — {min(99, pct)}% @ {speed_mbs:.1f} MB/s{eta_str})"
                 update_job_progress(
                     status=st_txt,
                     current_file=display_name,
@@ -957,6 +1486,7 @@ def _copy_file_rf_sidecar(rf_exe, src_path, dst_path, display_name, total_bytes,
                     file_copied_mb=copied_mb,
                     file_total_mb=total_mb
                 )
+                update_peer_disk_op(detail=st_txt, progress=min(100, pct))
         proc.wait(timeout=10)
         stderr_out = proc.stderr.read().strip() if proc.stderr else ""
     finally:
@@ -994,6 +1524,9 @@ def copy_file_with_progress(src_path, dst_path, label="", job_id=None):
     speed_limit = int(COPY_ENGINE_CONFIG.get("copy_speed_limit_mbs") or 0)
     verify_hash = bool(COPY_ENGINE_CONFIG.get("verify_copied_files", False))
 
+    wait_for_radarr_idle(reason=f"Copy {display_name}", job_id=job_id, same_drive=False, max_wait_s=180)
+    wait_for_peer_drive_idle([src_path, dst_path], reason=f"Copy {display_name}", job_id=job_id)
+
     update_job_progress(
         status=f"Copying {display_name} (0.0 / {total_mb} MB — 0%)",
         current_file=display_name,
@@ -1003,52 +1536,53 @@ def copy_file_with_progress(src_path, dst_path, label="", job_id=None):
         file_total_mb=total_mb
     )
 
-    used_rf_sidecar = False
-    if os.name == "nt" and engine == "rf_copy":
-        rf_exe = resolve_rf_copy_executable()
-        if rf_exe:
-            try:
-                _copy_file_rf_sidecar(
-                    rf_exe, src_path, dst_path, display_name, total_bytes,
-                    job_id=job_id, speed_limit_mbs=speed_limit, verify=verify_hash, stall_timeout=60
-                )
-                used_rf_sidecar = True
-            except (InterruptedError, TimeoutError):
-                raise
-            except Exception as exc:
-                log_event(f"Rust rf_copy.exe fallback to Native Win32 for {display_name}: {exc}", "WARN")
+    with track_peer_disk_op("copy", [src_path, dst_path], detail=f"Copying {display_name} ({total_mb} MB)"):
+        used_rf_sidecar = False
+        if os.name == "nt" and engine == "rf_copy":
+            rf_exe = resolve_rf_copy_executable()
+            if rf_exe:
+                try:
+                    _copy_file_rf_sidecar(
+                        rf_exe, src_path, dst_path, display_name, total_bytes,
+                        job_id=job_id, speed_limit_mbs=speed_limit, verify=verify_hash, stall_timeout=60
+                    )
+                    used_rf_sidecar = True
+                except (InterruptedError, TimeoutError):
+                    raise
+                except Exception as exc:
+                    log_event(f"Rust rf_copy.exe fallback to Native Win32 for {display_name}: {exc}", "WARN")
 
-    if not used_rf_sidecar:
-        if os.name == "nt" and engine in ("rf_copy", "fast_win32"):
-            try:
-                _copy_file_win32_fast(
-                    src_lp, dst_lp, display_name, total_bytes,
-                    job_id=job_id, speed_limit_mbs=speed_limit, stall_timeout=60
-                )
-            except (InterruptedError, TimeoutError):
-                raise
-            except Exception as exc:
-                log_event(f"Fast Win32 copy fallback to Python chunked copy for {display_name}: {exc}", "WARN")
+        if not used_rf_sidecar:
+            if os.name == "nt" and engine in ("rf_copy", "fast_win32"):
+                try:
+                    _copy_file_win32_fast(
+                        src_lp, dst_lp, display_name, total_bytes,
+                        job_id=job_id, speed_limit_mbs=speed_limit, stall_timeout=60
+                    )
+                except (InterruptedError, TimeoutError):
+                    raise
+                except Exception as exc:
+                    log_event(f"Fast Win32 copy fallback to Python chunked copy for {display_name}: {exc}", "WARN")
+                    _copy_file_python_chunked(
+                        src_lp, dst_lp, display_name, total_bytes,
+                        job_id=job_id, speed_limit_mbs=speed_limit
+                    )
+            else:
                 _copy_file_python_chunked(
                     src_lp, dst_lp, display_name, total_bytes,
                     job_id=job_id, speed_limit_mbs=speed_limit
                 )
-        else:
-            _copy_file_python_chunked(
-                src_lp, dst_lp, display_name, total_bytes,
-                job_id=job_id, speed_limit_mbs=speed_limit
-            )
 
-        if verify_hash:
-            src_sha = _compute_file_sha256(src_path, label=f"{display_name} (source)", job_id=job_id)
-            dst_sha = _compute_file_sha256(dst_path, label=f"{display_name} (copy)", job_id=job_id)
-            if src_sha != dst_sha:
-                try:
-                    if os.path.exists(dst_lp):
-                        os.remove(dst_lp)
-                except OSError:
-                    pass
-                raise OSError(f"SHA-256 checksum mismatch after copy for {display_name} — aborted safely; source untouched.")
+            if verify_hash:
+                src_sha = _compute_file_sha256(src_path, label=f"{display_name} (source)", job_id=job_id)
+                dst_sha = _compute_file_sha256(dst_path, label=f"{display_name} (copy)", job_id=job_id)
+                if src_sha != dst_sha:
+                    try:
+                        if os.path.exists(dst_lp):
+                            os.remove(dst_lp)
+                    except OSError:
+                        pass
+                    raise OSError(f"SHA-256 checksum mismatch after copy for {display_name} — aborted safely; source untouched.")
 
     verify_label = " • Verified" if verify_hash else ""
     update_job_progress(
@@ -1174,7 +1708,8 @@ def focus_existing_browser_window(title_keyword=APP_NAME):
                 if length > 0:
                     buf = ctypes.create_unicode_buffer(length + 1)
                     user32.GetWindowTextW(hwnd, buf, length + 1)
-                    if needle in buf.value.lower():
+                    low = buf.value.lower()
+                    if needle in low and "log console" not in low:
                         found_hwnds.append(hwnd)
                         return False
             return True
@@ -1203,11 +1738,12 @@ def open_dashboard_browser(url):
         log_event(f"Could not auto-launch browser (open {url} manually): {exc}", "WARN")
 
 
-def open_or_reuse_dashboard_browser(url, wait_seconds=2.8):
+def open_or_reuse_dashboard_browser(url, wait_seconds=3.8):
     """
     Waits briefly for an already-open dashboard tab to reconnect and auto-refresh.
     If an existing tab reconnects, focuses its browser window instead of opening a duplicate tab.
     """
+    focus_existing_browser_window(APP_NAME)
     if CLIENT_CONNECTED_EVENT.wait(timeout=wait_seconds):
         log_event(f"Reused and refreshed existing browser tab for {APP_NAME} (skipped opening duplicate tab).", "INFO")
         focus_existing_browser_window(APP_NAME)
@@ -1217,6 +1753,476 @@ def open_or_reuse_dashboard_browser(url, wait_seconds=2.8):
         log_event(f"Launched default web browser at {url}", "INFO")
     except Exception as exc:
         log_event(f"Could not auto-launch browser (open {url} manually): {exc}", "WARN")
+
+
+# --- WINDOWS NOTIFICATION AREA (SYSTEM TRAY) & LOG CONSOLE CONTROLLER ---
+_TRAY_GLYPHS = {
+    "R": [
+        "1111100",
+        "1100110",
+        "1100011",
+        "1100110",
+        "1111100",
+        "1101100",
+        "1100110",
+        "1100011",
+        "1100011",
+    ],
+    "S": [
+        "0111110",
+        "1100011",
+        "1100000",
+        "0111100",
+        "0001110",
+        "0000011",
+        "0000011",
+        "1100011",
+        "0111110",
+    ],
+    "P": [
+        "1111100",
+        "1100110",
+        "1100011",
+        "1100110",
+        "1111100",
+        "1100000",
+        "1100000",
+        "1100000",
+        "1100000",
+    ],
+}
+
+
+def _create_brand_hicon(bg_rgb, fg_rgb, letter):
+    """Creates a 32x32 32-bit ARGB Win32 HICON with a rounded brand badge and bold letter."""
+    if os.name != "nt":
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
+
+        class BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [
+                ("biSize", wintypes.DWORD),
+                ("biWidth", wintypes.LONG),
+                ("biHeight", wintypes.LONG),
+                ("biPlanes", wintypes.WORD),
+                ("biBitCount", wintypes.WORD),
+                ("biCompression", wintypes.DWORD),
+                ("biSizeImage", wintypes.DWORD),
+                ("biXPelsPerMeter", wintypes.LONG),
+                ("biYPelsPerMeter", wintypes.LONG),
+                ("biClrUsed", wintypes.DWORD),
+                ("biClrImportant", wintypes.DWORD),
+            ]
+
+        class ICONINFO(ctypes.Structure):
+            _fields_ = [
+                ("fIcon", wintypes.BOOL),
+                ("xHotspot", wintypes.DWORD),
+                ("yHotspot", wintypes.DWORD),
+                ("hbmMask", wintypes.HBITMAP),
+                ("hbmColor", wintypes.HBITMAP),
+            ]
+
+        gdi32.CreateDIBSection.argtypes = [
+            wintypes.HDC, ctypes.c_void_p, wintypes.UINT,
+            ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD,
+        ]
+        gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+        gdi32.CreateBitmap.argtypes = [ctypes.c_int, ctypes.c_int, wintypes.UINT, wintypes.UINT, ctypes.c_void_p]
+        gdi32.CreateBitmap.restype = wintypes.HBITMAP
+        gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        gdi32.DeleteObject.restype = wintypes.BOOL
+        user32.CreateIconIndirect.argtypes = [ctypes.POINTER(ICONINFO)]
+        user32.CreateIconIndirect.restype = wintypes.HICON
+
+        size = 32
+        bmi = BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.biWidth = size
+        bmi.biHeight = -size
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = 0  # BI_RGB
+
+        bits_ptr = ctypes.c_void_p()
+        hbm_color = gdi32.CreateDIBSection(None, ctypes.byref(bmi), 0, ctypes.byref(bits_ptr), None, 0)
+        if not hbm_color or not bits_ptr.value:
+            return None
+
+        br, bg, bb = bg_rgb
+        fr, fg, fb = fg_rgb
+        buf = bytearray(size * size * 4)
+        radius = 6
+        for y in range(size):
+            for x in range(size):
+                dx = max(radius - x, x - (size - 1 - radius), 0)
+                dy = max(radius - y, y - (size - 1 - radius), 0)
+                if dx * dx + dy * dy <= radius * radius:
+                    idx = (y * size + x) * 4
+                    buf[idx] = bb
+                    buf[idx + 1] = bg
+                    buf[idx + 2] = br
+                    buf[idx + 3] = 255
+
+        glyph = _TRAY_GLYPHS.get(str(letter).upper(), _TRAY_GLYPHS["R"])
+        ox, oy = 9, 7
+        for gy, row in enumerate(glyph):
+            for gx, ch in enumerate(row):
+                if ch == "1":
+                    for sy in range(2):
+                        for sx in range(2):
+                            px, py = ox + gx * 2 + sx, oy + gy * 2 + sy
+                            if 0 <= px < size and 0 <= py < size:
+                                idx = (py * size + px) * 4
+                                buf[idx] = fb
+                                buf[idx + 1] = fg
+                                buf[idx + 2] = fr
+                                buf[idx + 3] = 255
+
+        ctypes.memmove(bits_ptr.value, (ctypes.c_ubyte * len(buf)).from_buffer(buf), len(buf))
+        mask_buf = (ctypes.c_ubyte * (size * 4))()
+        hbm_mask = gdi32.CreateBitmap(size, size, 1, 1, ctypes.byref(mask_buf))
+
+        ii = ICONINFO(True, 0, 0, hbm_mask, hbm_color)
+        hicon = user32.CreateIconIndirect(ctypes.byref(ii))
+        gdi32.DeleteObject(hbm_color)
+        if hbm_mask:
+            gdi32.DeleteObject(hbm_mask)
+        return hicon or None
+    except Exception:
+        return None
+
+
+class _WindowsTrayController:
+    """Pure Win32 Notification Area (System Tray) icon and console log window controller."""
+
+    def __init__(self, app_name, tooltip, bg_rgb, letter, on_open_dashboard, on_exit):
+        self.app_name = app_name
+        self.console_title = f"{app_name} — Log Console"
+        self.tooltip = str(tooltip)[:127]
+        self.bg_rgb = bg_rgb
+        self.letter = letter
+        self.on_open_dashboard = on_open_dashboard
+        self.on_exit = on_exit
+        self._hwnd = None
+        self._hicon = None
+        self._nid = None
+        self._tray_added = False
+        self._console_hwnd = None
+        self._console_hidden = False
+        self._wndproc_ref = None
+        self._thread = None
+        self._stopped = threading.Event()
+
+    def _resolve_console_hwnd(self):
+        if os.name != "nt":
+            return None
+        try:
+            kernel32 = ctypes.windll.kernel32
+            user32 = ctypes.windll.user32
+            kernel32.GetConsoleWindow.restype = wintypes.HWND
+            user32.IsWindowVisible.argtypes = [wintypes.HWND]
+            user32.IsWindowVisible.restype = wintypes.BOOL
+            user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+            user32.GetClassNameW.restype = ctypes.c_int
+
+            chwnd = kernel32.GetConsoleWindow()
+            if chwnd and user32.IsWindowVisible(chwnd):
+                return chwnd
+
+            found = []
+            needle = self.console_title.lower()
+            WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+            def _cb(hwnd, _lp):
+                if user32.IsWindowVisible(hwnd):
+                    cls_buf = ctypes.create_unicode_buffer(128)
+                    user32.GetClassNameW(hwnd, cls_buf, 128)
+                    if cls_buf.value in ("ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"):
+                        tlen = user32.GetWindowTextLengthW(hwnd)
+                        if tlen > 0:
+                            tbuf = ctypes.create_unicode_buffer(tlen + 1)
+                            user32.GetWindowTextW(hwnd, tbuf, tlen + 1)
+                            if needle in tbuf.value.lower():
+                                found.append(hwnd)
+                                return False
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(_cb), 0)
+            if found:
+                return found[0]
+            return chwnd or None
+        except Exception:
+            return None
+
+    def hide_console(self):
+        if not self._tray_added:
+            return
+        chwnd = self._console_hwnd or self._resolve_console_hwnd()
+        if chwnd:
+            self._console_hwnd = chwnd
+            try:
+                user32 = ctypes.windll.user32
+                user32.ShowWindow(chwnd, 6)  # SW_MINIMIZE
+                time.sleep(0.06)
+                user32.ShowWindow(chwnd, 0)  # SW_HIDE
+                self._console_hidden = True
+            except Exception:
+                pass
+
+    def show_console(self):
+        chwnd = self._console_hwnd or self._resolve_console_hwnd()
+        if chwnd:
+            self._console_hwnd = chwnd
+            try:
+                user32 = ctypes.windll.user32
+                user32.ShowWindow(chwnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow(chwnd)
+                self._console_hidden = False
+            except Exception:
+                pass
+
+    def start(self):
+        if os.name != "nt" or "--no-tray" in sys.argv:
+            return
+        try:
+            ctypes.windll.kernel32.SetConsoleTitleW(self.console_title)
+        except Exception:
+            pass
+        self._console_hwnd = self._resolve_console_hwnd()
+        self._thread = threading.Thread(target=self._run_loop, name="rc_tray_loop", daemon=True)
+        self._thread.start()
+        atexit.register(self.stop)
+
+    def stop(self):
+        if self._stopped.is_set():
+            return
+        self._stopped.set()
+        if os.name != "nt":
+            return
+        try:
+            if self._tray_added and self._nid is not None:
+                ctypes.windll.shell32.Shell_NotifyIconW(2, ctypes.byref(self._nid))  # NIM_DELETE
+                self._tray_added = False
+            if self._hwnd:
+                ctypes.windll.user32.PostMessageW(self._hwnd, 0x0010, 0, 0)  # WM_CLOSE
+        except Exception:
+            pass
+
+    def _run_loop(self):
+        try:
+            user32 = ctypes.windll.user32
+            shell32 = ctypes.windll.shell32
+            kernel32 = ctypes.windll.kernel32
+
+            WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+            class WNDCLASSEXW(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.UINT),
+                    ("style", wintypes.UINT),
+                    ("lpfnWndProc", WNDPROC),
+                    ("cbClsExtra", ctypes.c_int),
+                    ("cbWndExtra", ctypes.c_int),
+                    ("hInstance", wintypes.HINSTANCE),
+                    ("hIcon", wintypes.HICON),
+                    ("hCursor", wintypes.HANDLE),
+                    ("hbrBackground", wintypes.HBRUSH),
+                    ("lpszMenuName", wintypes.LPCWSTR),
+                    ("lpszClassName", wintypes.LPCWSTR),
+                    ("hIconSm", wintypes.HICON),
+                ]
+
+            class GUID(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", wintypes.DWORD),
+                    ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD),
+                    ("Data4", ctypes.c_ubyte * 8),
+                ]
+
+            class NOTIFYICONDATAW(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.DWORD),
+                    ("hWnd", wintypes.HWND),
+                    ("uID", wintypes.UINT),
+                    ("uFlags", wintypes.UINT),
+                    ("uCallbackMessage", wintypes.UINT),
+                    ("hIcon", wintypes.HICON),
+                    ("szTip", wintypes.WCHAR * 128),
+                    ("dwState", wintypes.DWORD),
+                    ("dwStateMask", wintypes.DWORD),
+                    ("szInfo", wintypes.WCHAR * 256),
+                    ("uTimeoutOrVersion", wintypes.UINT),
+                    ("szInfoTitle", wintypes.WCHAR * 64),
+                    ("dwInfoFlags", wintypes.DWORD),
+                    ("guidItem", GUID),
+                    ("hBalloonIcon", wintypes.HICON),
+                ]
+
+            user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.DefWindowProcW.restype = ctypes.c_ssize_t
+            user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+            user32.RegisterClassExW.restype = wintypes.ATOM
+            user32.CreateWindowExW.argtypes = [
+                wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p,
+            ]
+            user32.CreateWindowExW.restype = wintypes.HWND
+            user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+            user32.SetTimer.restype = ctypes.c_size_t
+            user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+            user32.KillTimer.restype = wintypes.BOOL
+            user32.CreatePopupMenu.restype = wintypes.HMENU
+            user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+            user32.AppendMenuW.restype = wintypes.BOOL
+            user32.SetMenuDefaultItem.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.UINT]
+            user32.SetMenuDefaultItem.restype = wintypes.BOOL
+            user32.TrackPopupMenu.argtypes = [
+                wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, wintypes.HWND, ctypes.c_void_p,
+            ]
+            user32.TrackPopupMenu.restype = wintypes.BOOL
+            user32.DestroyMenu.argtypes = [wintypes.HMENU]
+            user32.DestroyMenu.restype = wintypes.BOOL
+            user32.DestroyWindow.argtypes = [wintypes.HWND]
+            user32.DestroyWindow.restype = wintypes.BOOL
+            user32.DestroyIcon.argtypes = [wintypes.HICON]
+            user32.DestroyIcon.restype = wintypes.BOOL
+            user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
+            user32.LoadIconW.restype = wintypes.HICON
+            user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+            user32.GetCursorPos.restype = wintypes.BOOL
+            user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+            user32.SetForegroundWindow.restype = wintypes.BOOL
+            user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.ShowWindow.restype = wintypes.BOOL
+            user32.IsIconic.argtypes = [wintypes.HWND]
+            user32.IsIconic.restype = wintypes.BOOL
+            user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.PostMessageW.restype = wintypes.BOOL
+            user32.PostQuitMessage.argtypes = [ctypes.c_int]
+            kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+            kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+            shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+            shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+
+            WM_TRAY = 0x8000 + 20
+            WM_TIMER = 0x0113
+            WM_CLOSE = 0x0010
+            WM_DESTROY = 0x0002
+            WM_LBUTTONUP = 0x0202
+            WM_LBUTTONDBLCLK = 0x0203
+            WM_RBUTTONUP = 0x0205
+            ID_OPEN = 1001
+            ID_TOGGLE = 1002
+            ID_EXIT = 1003
+
+            def _show_menu(hwnd):
+                menu = user32.CreatePopupMenu()
+                if not menu:
+                    return
+                try:
+                    user32.AppendMenuW(menu, 0x0000, ID_OPEN, "Open Dashboard")
+                    user32.SetMenuDefaultItem(menu, ID_OPEN, 0)
+                    toggle_lbl = "Show Log Window" if self._console_hidden else "Hide Log Window"
+                    user32.AppendMenuW(menu, 0x0000, ID_TOGGLE, toggle_lbl)
+                    user32.AppendMenuW(menu, 0x0800, 0, None)  # MF_SEPARATOR
+                    user32.AppendMenuW(menu, 0x0000, ID_EXIT, f"Exit {self.app_name}")
+                    pt = wintypes.POINT()
+                    user32.GetCursorPos(ctypes.byref(pt))
+                    user32.SetForegroundWindow(hwnd)
+                    cmd = user32.TrackPopupMenu(menu, 0x0100 | 0x0080 | 0x0002, pt.x, pt.y, 0, hwnd, None)
+                    user32.PostMessageW(hwnd, 0, 0, 0)
+                    if cmd == ID_OPEN:
+                        threading.Thread(target=self.on_open_dashboard, daemon=True).start()
+                    elif cmd == ID_TOGGLE:
+                        if self._console_hidden:
+                            self.show_console()
+                        else:
+                            self.hide_console()
+                    elif cmd == ID_EXIT:
+                        self.stop()
+                        threading.Thread(target=self.on_exit, daemon=True).start()
+                finally:
+                    user32.DestroyMenu(menu)
+
+            def _wndproc(hwnd, msg, wparam, lparam):
+                if msg == WM_TRAY:
+                    ev = int(lparam) & 0xFFFF
+                    if ev == WM_LBUTTONDBLCLK:
+                        threading.Thread(target=self.on_open_dashboard, daemon=True).start()
+                    elif ev in (WM_RBUTTONUP, WM_LBUTTONUP):
+                        _show_menu(hwnd)
+                    return 0
+                if msg == WM_TIMER:
+                    if not self._console_hidden and self._console_hwnd:
+                        try:
+                            if user32.IsIconic(self._console_hwnd):
+                                user32.ShowWindow(self._console_hwnd, 0)
+                                self._console_hidden = True
+                        except Exception:
+                            pass
+                    return 0
+                if msg == WM_CLOSE:
+                    user32.DestroyWindow(hwnd)
+                    return 0
+                if msg == WM_DESTROY:
+                    user32.KillTimer(hwnd, 1)
+                    if self._tray_added and self._nid is not None:
+                        shell32.Shell_NotifyIconW(2, ctypes.byref(self._nid))
+                        self._tray_added = False
+                    user32.PostQuitMessage(0)
+                    return 0
+                return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+            self._wndproc_ref = WNDPROC(_wndproc)
+            hinst = kernel32.GetModuleHandleW(None)
+            cls_name = f"ArrCompanionTray_{os.getpid()}_{int(time.time() * 1000)}"
+            wc = WNDCLASSEXW()
+            wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+            wc.lpfnWndProc = self._wndproc_ref
+            wc.hInstance = hinst
+            wc.lpszClassName = cls_name
+            if not user32.RegisterClassExW(ctypes.byref(wc)):
+                return
+
+            hwnd = user32.CreateWindowExW(0, cls_name, self.app_name, 0, 0, 0, 0, 0, None, None, hinst, None)
+            if not hwnd:
+                return
+            self._hwnd = hwnd
+
+            hicon = _create_brand_hicon(self.bg_rgb, (0x18, 0x18, 0x18), self.letter)
+            custom_icon = bool(hicon)
+            if not hicon:
+                hicon = user32.LoadIconW(None, ctypes.cast(32512, wintypes.LPCWSTR))
+            self._hicon = hicon
+
+            nid = NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+            nid.hWnd = hwnd
+            nid.uID = 1
+            nid.uFlags = 0x01 | 0x02 | 0x04  # NIF_MESSAGE | NIF_ICON | NIF_TIP
+            nid.uCallbackMessage = WM_TRAY
+            nid.hIcon = hicon
+            nid.szTip = self.tooltip
+            self._nid = nid
+
+            if shell32.Shell_NotifyIconW(0, ctypes.byref(nid)):  # NIM_ADD
+                self._tray_added = True
+                self.hide_console()
+                user32.SetTimer(hwnd, 1, 350, None)
+                msg = wintypes.MSG()
+                while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                    user32.TranslateMessage(ctypes.byref(msg))
+                    user32.DispatchMessageW(ctypes.byref(msg))
+            if custom_icon and hicon:
+                user32.DestroyIcon(hicon)
+        except Exception as exc:
+            log_event(f"Notification area tray unavailable ({exc}); keeping console window visible.", "WARN")
 
 
 # --- WINDOWS DPAPI CREDENTIAL ENCRYPTION (64-BIT SAFE) ---
@@ -1626,13 +2632,25 @@ def load_config():
         except (TypeError, ValueError):
             merged["copy_speed_limit_mbs"] = 0
         merged["verify_copied_files"] = bool(merged.get("verify_copied_files", False))
+        merged["post_move_auto_contig"] = bool(merged.get("post_move_auto_contig", True))
+        merged["wait_for_peer_disk_ops"] = bool(merged.get("wait_for_peer_disk_ops", True))
+        merged["wait_for_radarr_jobs"] = bool(merged.get("wait_for_radarr_jobs", True))
+        merged["auto_scan_enabled"] = bool(merged.get("auto_scan_enabled", True))
+        merged["auto_scan_interval_minutes"] = clamp_auto_scan_minutes(merged.get("auto_scan_interval_minutes", 5))
+        raw_dx = merged.get("defrag_x_last_runs")
+        merged["defrag_x_last_runs"] = dict(raw_dx) if isinstance(raw_dx, dict) else {}
         global AUTO_CLEAR_COMPLETED_JOBS, JOB_QUEUE_SORT
         AUTO_CLEAR_COMPLETED_JOBS = merged["auto_clear_completed_jobs"]
         JOB_QUEUE_SORT = merged["job_queue_sort"]
+        AUTO_SCAN_CONFIG["enabled"] = merged["auto_scan_enabled"]
+        AUTO_SCAN_CONFIG["interval_minutes"] = merged["auto_scan_interval_minutes"]
         COPY_ENGINE_CONFIG.update({
             "copy_engine": merged["copy_engine"],
             "copy_speed_limit_mbs": merged["copy_speed_limit_mbs"],
-            "verify_copied_files": merged["verify_copied_files"]
+            "verify_copied_files": merged["verify_copied_files"],
+            "post_move_auto_contig": merged["post_move_auto_contig"],
+            "wait_for_peer_disk_ops": merged["wait_for_peer_disk_ops"],
+            "wait_for_radarr_jobs": merged["wait_for_radarr_jobs"]
         })
 
         needs_migration = False
@@ -1742,15 +2760,26 @@ def save_config(cfg):
         "job_queue_sort": str(cfg.get("job_queue_sort") or "newest").strip().lower() if str(cfg.get("job_queue_sort") or "newest").strip().lower() in ("newest", "oldest") else "newest",
         "copy_engine": str(cfg.get("copy_engine") or "rf_copy").strip().lower() if str(cfg.get("copy_engine") or "rf_copy").strip().lower() in ("rf_copy", "fast_win32", "python") else "rf_copy",
         "copy_speed_limit_mbs": max(0, min(5000, int(cfg.get("copy_speed_limit_mbs") or 0))) if str(cfg.get("copy_speed_limit_mbs") or "0").lstrip("-").isdigit() else 0,
-        "verify_copied_files": bool(cfg.get("verify_copied_files", False))
+        "verify_copied_files": bool(cfg.get("verify_copied_files", False)),
+        "post_move_auto_contig": bool(cfg.get("post_move_auto_contig", True)),
+        "wait_for_peer_disk_ops": bool(cfg.get("wait_for_peer_disk_ops", True)),
+        "wait_for_radarr_jobs": bool(cfg.get("wait_for_radarr_jobs", True)),
+        "auto_scan_enabled": bool(cfg.get("auto_scan_enabled", True)),
+        "auto_scan_interval_minutes": clamp_auto_scan_minutes(cfg.get("auto_scan_interval_minutes", 5)),
+        "defrag_x_last_runs": dict(cfg.get("defrag_x_last_runs") or {}) if isinstance(cfg.get("defrag_x_last_runs"), dict) else {}
     }
     global AUTO_CLEAR_COMPLETED_JOBS, JOB_QUEUE_SORT
     AUTO_CLEAR_COMPLETED_JOBS = disk_payload["auto_clear_completed_jobs"]
     JOB_QUEUE_SORT = disk_payload["job_queue_sort"]
+    AUTO_SCAN_CONFIG["enabled"] = disk_payload["auto_scan_enabled"]
+    AUTO_SCAN_CONFIG["interval_minutes"] = disk_payload["auto_scan_interval_minutes"]
     COPY_ENGINE_CONFIG.update({
         "copy_engine": disk_payload["copy_engine"],
         "copy_speed_limit_mbs": disk_payload["copy_speed_limit_mbs"],
-        "verify_copied_files": disk_payload["verify_copied_files"]
+        "verify_copied_files": disk_payload["verify_copied_files"],
+        "post_move_auto_contig": disk_payload["post_move_auto_contig"],
+        "wait_for_peer_disk_ops": disk_payload["wait_for_peer_disk_ops"],
+        "wait_for_radarr_jobs": disk_payload["wait_for_radarr_jobs"]
     })
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -2274,7 +3303,9 @@ def fetch_radarr_movie_index(cfg):
                 "title": title,
                 "original_title": original_title,
                 "year": year,
-                "path": os.path.normpath(folder_path) if folder_path else ""
+                "path": os.path.normpath(folder_path) if folder_path else "",
+                "has_file": bool(m.get("hasFile")),
+                "size_on_disk": int(m.get("sizeOnDisk") or 0)
             }
 
             index["tmdb_to_movie"][str(tmdb_id)] = entry
@@ -3301,7 +4332,7 @@ def relaunch_as_administrator():
             exe = sys.executable
             script = os.path.abspath(__file__)
             params = f'"{script}" --no-browser'
-        cwd = APP_DIR
+        cwd = BASE_DIR
         rc_val = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, cwd, 1)
         if rc_val <= 32:
             return False, f"UAC elevation was cancelled or blocked by Windows (code {rc_val})."
@@ -3312,33 +4343,35 @@ def relaunch_as_administrator():
 
 
 # --- MULTI-DRIVE DUPLICATE SCANNER ---
-def scan_all_drives(cfg):
+def scan_all_drives(cfg, trigger_source="manual"):
     """Scans all online library and download folders, matching duplicates against Radarr TMDB IDs."""
-    jid = begin_job("Drive Scan", "Checking peer scan status and preparing drive scan...", total=1)
-    mutex_handle = None
-    try:
-        mutex_handle = acquire_shared_disk_scan_lock(
-            job_id=jid,
-            on_wait=lambda msg, _peer: update_job_progress(status=msg, overall_percent=0),
-        )
-        update_job_progress(status="Indexing Radarr library and scanning online drives...", overall_percent=5)
-        return _scan_all_drives_locked(cfg, jid)
-    except Exception as exc:
-        finish_job(jid, f"Drive scan failed: {exc}", state="failed")
-        log_event(f"Drive scan failed: {exc}", "ERROR")
-        raise
-    finally:
-        if mutex_handle is not None:
-            release_shared_disk_scan_lock(mutex_handle)
-        else:
-            with LOCAL_SCAN_LOCK:
-                if LOCAL_SCAN_STATE.get("job_id") == jid:
-                    LOCAL_SCAN_STATE["waiting_for_peer"] = False
-                    LOCAL_SCAN_STATE["job_id"] = None
-                    LOCAL_SCAN_STATE["status"] = "Idle"
+    with SCAN_EXEC_LOCK:
+        job_title = "Auto Drive Scan" if trigger_source == "auto" else "Drive Scan"
+        jid = begin_job(job_title, "Checking peer scan status and preparing drive scan...", total=1)
+        mutex_handle = None
+        try:
+            mutex_handle = acquire_shared_disk_scan_lock(
+                job_id=jid,
+                on_wait=lambda msg, _peer: update_job_progress(status=msg, overall_percent=0),
+            )
+            update_job_progress(status="Indexing Radarr library and scanning online drives...", overall_percent=5)
+            return _scan_all_drives_locked(cfg, jid, trigger_source=trigger_source)
+        except Exception as exc:
+            finish_job(jid, f"Drive scan failed: {exc}", state="failed")
+            log_event(f"Drive scan failed: {exc}", "ERROR")
+            raise
+        finally:
+            if mutex_handle is not None:
+                release_shared_disk_scan_lock(mutex_handle)
+            else:
+                with LOCAL_SCAN_LOCK:
+                    if LOCAL_SCAN_STATE.get("job_id") == jid:
+                        LOCAL_SCAN_STATE["waiting_for_peer"] = False
+                        LOCAL_SCAN_STATE["job_id"] = None
+                        LOCAL_SCAN_STATE["status"] = "Idle"
 
 
-def _scan_all_drives_locked(cfg, jid):
+def _scan_all_drives_locked(cfg, jid, trigger_source="manual"):
     """Internal drive scan body executed while holding the shared cross-app disk scan lock."""
     radarr_index = fetch_radarr_movie_index(cfg)
     naming_cfg = fetch_radarr_naming_config(cfg)
@@ -3397,7 +4430,14 @@ def _scan_all_drives_locked(cfg, jid):
                     seen_paths.add(norm_key)
 
                     # Exclude files currently being moved/copied so in-flight transfers are never flagged as duplicates
-                    if is_path_in_active_transfer(full_path) or os.path.exists(win_long_path(full_path + ".rc_tmp")):
+                    tmp_marker = win_long_path(full_path + ".rc_tmp")
+                    has_fresh_tmp = False
+                    if os.path.exists(tmp_marker):
+                        try:
+                            has_fresh_tmp = (time.time() - os.path.getmtime(tmp_marker)) < 120.0
+                        except OSError:
+                            has_fresh_tmp = False
+                    if is_path_in_active_transfer(full_path) or has_fresh_tmp:
                         skipped_active_transfers += 1
                         continue
 
@@ -3439,6 +4479,7 @@ def _scan_all_drives_locked(cfg, jid):
 
     duplicate_groups = []
     intake_candidates = []
+    radarr_missing_on_disk = []
     auto_rename = bool(cfg.get("auto_rename_promoted", True))
     default_staging = resolve_default_staging_folder(cfg)
 
@@ -3473,9 +4514,23 @@ def _scan_all_drives_locked(cfg, jid):
                                 break
                         except ValueError:
                             continue
+                radarr_db_in_download = False
+                if radarr_db_folder:
+                    norm_rdb = os.path.normcase(os.path.abspath(radarr_db_folder))
+                    for dl_r in (cfg.get("download_folders") or []):
+                        if not dl_r:
+                            continue
+                        norm_dl = os.path.normcase(os.path.abspath(dl_r))
+                        try:
+                            if os.path.commonpath([norm_rdb, norm_dl]) == norm_dl:
+                                radarr_db_in_download = True
+                                break
+                        except ValueError:
+                            continue
                 radarr_db_valid = (
                     bool(radarr_db_folder)
                     and (not radarr_db_in_ignored)
+                    and (not radarr_db_in_download)
                     and is_path_within_configured_roots(radarr_db_folder, cfg)
                 )
 
@@ -3509,6 +4564,41 @@ def _scan_all_drives_locked(cfg, jid):
                     "subtitle_count": len(subs),
                     "cross_drive_transfer": cross_drv
                 })
+            elif (
+                len(items) == 1
+                and items[0]["role"] == "library"
+                and items[0].get("radarr_movie_id") is not None
+                and radarr_index.get("connected")
+            ):
+                single = items[0]
+                meta = single.get("movie_meta") or {}
+                if not meta.get("has_file") and int(meta.get("size_on_disk") or 0) <= 0:
+                    try:
+                        fsize_b = os.path.getsize(win_long_path(single["path"]))
+                    except OSError:
+                        fsize_b = 0
+                    radarr_exp = os.path.normpath(meta.get("path") or "").strip()
+                    actual_folder = os.path.normpath(single["folder"])
+                    path_mismatch = bool(
+                        radarr_exp
+                        and os.path.normcase(os.path.abspath(actual_folder)) != os.path.normcase(os.path.abspath(radarr_exp))
+                    )
+                    radarr_missing_on_disk.append({
+                        "radarr_movie_id": single["radarr_movie_id"],
+                        "tmdb_id": meta.get("tmdb_id") or "",
+                        "title": single["display_name"],
+                        "year": meta.get("year") or "",
+                        "file_path": single["path"],
+                        "filename": single["filename"],
+                        "folder": actual_folder,
+                        "root": os.path.normpath(single["root"]),
+                        "drive": single["drive"],
+                        "size_bytes": fsize_b,
+                        "size_gb": round(fsize_b / (1024 ** 3), 2),
+                        "radarr_expected_path": radarr_exp,
+                        "path_mismatch": path_mismatch,
+                        "action_hint": "Update Radarr Path & Rescan" if path_mismatch else "Rescan / Import in Radarr",
+                    })
             continue
 
         enriched = []
@@ -3617,6 +4707,7 @@ def _scan_all_drives_locked(cfg, jid):
 
     duplicate_groups.sort(key=lambda g: g["title"].lower())
     intake_candidates.sort(key=lambda c: c["title"].lower())
+    radarr_missing_on_disk.sort(key=lambda m: m["title"].lower())
     empty_movie_folders = find_empty_movie_folders(
         cfg,
         radarr_index=radarr_index,
@@ -3624,11 +4715,12 @@ def _scan_all_drives_locked(cfg, jid):
     )
     scan_summary = (
         f"Scan complete: {scanned_files} movie file(s) indexed, {len(duplicate_groups)} duplicate group(s), "
-        f"{len(intake_candidates)} stranded intake movie(s), {len(empty_movie_folders)} no-video folder(s)."
+        f"{len(intake_candidates)} stranded intake movie(s), {len(radarr_missing_on_disk)} missing-in-Radarr on disk, "
+        f"{len(empty_movie_folders)} no-video folder(s)."
     )
     finish_job(jid, scan_summary, state="completed")
     log_event(scan_summary, "INFO")
-    return {
+    report = {
         "scanned_files": scanned_files,
         "radarr_movies_indexed": radarr_index.get("count", 0),
         "radarr_connected": radarr_index.get("connected", False),
@@ -3637,8 +4729,82 @@ def _scan_all_drives_locked(cfg, jid):
         "offline_roots": offline_roots,
         "duplicate_groups": duplicate_groups,
         "intake_candidates": intake_candidates,
+        "radarr_missing_on_disk": radarr_missing_on_disk,
         "empty_movie_folders": empty_movie_folders
     }
+    global LAST_SCAN_SEQ, LAST_SCAN_AT, LAST_SCAN_COMPLETED_TS, LAST_SCAN_REPORT
+    now_label = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with LAST_SCAN_LOCK:
+        LAST_SCAN_SEQ += 1
+        LAST_SCAN_AT = now_label
+        LAST_SCAN_COMPLETED_TS = time.time()
+        report["scan_seq"] = LAST_SCAN_SEQ
+        report["scanned_at"] = now_label
+        report["trigger_source"] = trigger_source
+        LAST_SCAN_REPORT = report
+    return report
+
+
+def reimport_missing_radarr_movies(payload, cfg):
+    """
+    Imports/rescans movies whose video files already exist on disk in a Library folder
+    even though Radarr currently reports hasFile=False (Missing).
+    Updates Radarr's movie path/rootFolderPath if mismatched, then triggers RescanMovie.
+    """
+    items = payload.get("items") or []
+    if not items:
+        return {"ok": False, "message": "No movies supplied to import/rescan.", "imported": [], "failed": []}
+    if not (cfg.get("radarr_url") and cfg.get("radarr_api_key")):
+        return {"ok": False, "message": "Radarr URL / API key is not configured.", "imported": [], "failed": []}
+
+    imported = []
+    failed = []
+    jid = begin_job("Radarr Missing-on-Disk Import", f"Rescanning/importing {len(items)} movie(s) in Radarr...", total=len(items))
+    try:
+        for idx, it in enumerate(items):
+            mid = it.get("radarr_movie_id")
+            title = str(it.get("title") or f"Movie #{mid}")
+            folder = os.path.normpath(str(it.get("folder") or "").strip())
+            root = os.path.normpath(str(it.get("root") or "").strip())
+            fpath = str(it.get("file_path") or "").strip()
+            update_job_progress(
+                status=f"Importing ({idx + 1}/{len(items)}): {title}",
+                overall_current=idx,
+                overall_percent=int((idx / max(1, len(items))) * 100),
+                current_file=title,
+            )
+            if not mid or not str(mid).isdigit():
+                failed.append({"radarr_movie_id": mid, "title": title, "message": "Missing Radarr movie ID."})
+                continue
+            if fpath and not os.path.isfile(win_long_path(fpath)):
+                failed.append({"radarr_movie_id": int(mid), "title": title, "message": "File no longer exists on disk."})
+                continue
+            try:
+                _, cur_m = radarr_api_request(cfg, f"/api/v3/movie/{int(mid)}", method="GET", timeout=10)
+                if not isinstance(cur_m, dict) or cur_m.get("id") is None:
+                    failed.append({"radarr_movie_id": int(mid), "title": title, "message": "Movie not found in Radarr."})
+                    continue
+                cur_path = os.path.normcase(os.path.abspath(cur_m.get("path") or "")) if cur_m.get("path") else ""
+                new_path = os.path.normcase(os.path.abspath(folder)) if folder else ""
+                updated_path = False
+                if folder and new_path and cur_path != new_path:
+                    cur_m["path"] = folder
+                    if root:
+                        cur_m["rootFolderPath"] = root
+                    radarr_api_request(cfg, f"/api/v3/movie/{int(mid)}?moveFiles=false", method="PUT", payload=cur_m, timeout=12)
+                    updated_path = True
+                trigger_radarr_rescan(cfg, radarr_movie_id=int(mid), movie_title_hint=title)
+                detail = f"Updated Radarr path -> {folder} & triggered RescanMovie" if updated_path else "Triggered Radarr RescanMovie to import file on disk"
+                log_event(f"Missing-on-Disk Import ({title} [ID:{mid}]): {detail}", "INFO")
+                imported.append({"radarr_movie_id": int(mid), "title": title, "message": detail})
+            except Exception as exc:
+                log_event(f"Missing-on-Disk Import failed for '{title}': {exc}", "ERROR")
+                failed.append({"radarr_movie_id": int(mid), "title": title, "message": str(exc)})
+            update_job_progress(overall_current=idx + 1, overall_percent=int(((idx + 1) / max(1, len(items))) * 100))
+    finally:
+        summary = f"Radarr missing-on-disk import complete: {len(imported)} queued for import/rescan" + (f", {len(failed)} failed." if failed else ".")
+        finish_job(jid, summary, state="completed" if not failed else "warning")
+    return {"ok": len(failed) == 0, "message": summary, "imported": imported, "failed": failed}
 
 
 # --- FEATURE 3: INTAKE TRIAGE (SWEEP STRANDED BLACKHOLE DOWNLOADS TO STAGING ROOT) ---
@@ -4017,7 +5183,121 @@ def prune_empty_movie_folders(paths, cfg):
     }
 
 
-def execute_intake_import(payload, cfg):
+def _find_primary_video_in_folder(folder_path):
+    """Returns the largest non-sample video file (>= MIN_MOVIE_SIZE_BYTES) in folder_path, or None."""
+    if not folder_path or not os.path.isdir(win_long_path(folder_path)):
+        return None
+    best_path = None
+    best_size = -1
+    try:
+        for entry in os.scandir(win_long_path(folder_path)):
+            if not entry.is_file():
+                continue
+            ext = os.path.splitext(entry.name)[1].lower()
+            if ext not in VIDEO_EXTENSIONS:
+                continue
+            full_p = os.path.join(folder_path, entry.name)
+            if is_sample_video_file(full_p):
+                continue
+            try:
+                sz = entry.stat().st_size
+            except OSError:
+                continue
+            if sz >= MIN_MOVIE_SIZE_BYTES and sz > best_size:
+                best_size = sz
+                best_path = full_p
+    except OSError:
+        return None
+    return best_path
+
+
+def build_destination_collision_prompt(
+    src_video,
+    dst_video,
+    cfg,
+    movie_title="",
+    radarr_movie_id=None,
+    quality_profile_id=None,
+    context_type="intake",
+    extra=None,
+):
+    """
+    Compares an incoming movie file against an existing movie file at the destination using the
+    exact same Radarr Quality Profile + Custom Format + built-in technical quality scorer as
+    Duplicate Detection, returning a prompt payload for the dashboard UI.
+    """
+    src_specs = inspect_media_file(src_video)
+    dst_specs = inspect_media_file(dst_video)
+
+    assigned_qp = None
+    cached_cfs = []
+    if bool(cfg.get("use_radarr_quality_profiles", True)):
+        try:
+            r_idx = fetch_radarr_movie_index(cfg)
+            qp_by_id = r_idx.get("quality_profiles_by_id") or {}
+            cached_cfs = r_idx.get("custom_formats") or []
+            qid = quality_profile_id
+            if qid is None and radarr_movie_id is not None:
+                for m_obj in (r_idx.get("by_id") or {}).values():
+                    if str(m_obj.get("radarr_id")) == str(radarr_movie_id):
+                        qid = m_obj.get("quality_profile_id")
+                        break
+            if qid is not None:
+                assigned_qp = qp_by_id.get(int(qid))
+        except Exception:
+            assigned_qp = None
+
+    def _pack_side(side_key, label, fpath, specs):
+        item = dict(specs)
+        item["side"] = side_key
+        item["label"] = label
+        item["path"] = os.path.abspath(fpath)
+        item["filename"] = os.path.basename(fpath)
+        item["folder"] = os.path.dirname(os.path.abspath(fpath))
+        item["drive"] = get_drive_label(fpath)
+        item["role"] = "library" if side_key == "destination" else "download"
+        item["profile_eval"] = (
+            evaluate_radarr_profile_and_cfs(fpath, specs, assigned_qp, cached_cfs)
+            if assigned_qp is not None
+            else None
+        )
+        return item
+
+    src_item = _pack_side("source", "Incoming File", src_video, src_specs)
+    dst_item = _pack_side("destination", "Existing at Destination", dst_video, dst_specs)
+
+    def _rank_key(x):
+        if assigned_qp is not None:
+            pe = x.get("profile_eval")
+            return (
+                1 if (pe and pe["allowed"]) else 0,
+                int(pe["rank_index"]) if pe else -1,
+                1 if (pe and pe["meets_min_format_score"]) else 0,
+                int(pe["total_cf_score"]) if pe else 0,
+                1 if x["side"] == "destination" else 0,
+                int(x.get("score") or 0),
+                int(x.get("size_bytes") or 0),
+            )
+        return (
+            int(x.get("score") or 0),
+            1 if x["side"] == "destination" else 0,
+            int(x.get("size_bytes") or 0),
+        )
+
+    recommended = "keep_source" if _rank_key(src_item) > _rank_key(dst_item) else "keep_destination"
+    return {
+        "context_type": context_type,
+        "title": movie_title or os.path.splitext(os.path.basename(src_video))[0],
+        "radarr_movie_id": radarr_movie_id,
+        "recommended": recommended,
+        "scoring_mode": "radarr_profile" if assigned_qp is not None else "builtin",
+        "source": src_item,
+        "destination": dst_item,
+        "extra": extra or {},
+    }
+
+
+def execute_intake_import(payload, cfg, collision_out=None):
     """
     Sweeps a stranded new movie from a Download/Intake folder into the user's chosen staging root:
     1) Creates 'Movie Title (Year)' folder inside staging root (or uses Radarr DB folder if matched),
@@ -4058,10 +5338,29 @@ def execute_intake_import(payload, cfg):
                 f"{seed_hit['client']} ({seed_hit['state']}, ratio {seed_hit['ratio']}). Wait for seeding to finish."
             )
 
-    if staging_root and folder_name and payload.get("dest_source") != "Radarr DB Folder":
+    def _is_in_download_roots(p):
+        if not p:
+            return False
+        norm_p = os.path.normcase(os.path.abspath(p))
+        for dl_r in (cfg.get("download_folders") or []):
+            if not dl_r:
+                continue
+            norm_dl = os.path.normcase(os.path.abspath(dl_r))
+            try:
+                if os.path.commonpath([norm_p, norm_dl]) == norm_dl:
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    if staging_root and folder_name and (payload.get("dest_source") != "Radarr DB Folder" or _is_in_download_roots(target_folder)):
         final_folder = os.path.join(staging_root, folder_name)
     elif target_folder:
         final_folder = target_folder
+        if _is_in_download_roots(final_folder) and staging_root:
+            fallback_name = folder_name or os.path.basename(os.path.normpath(final_folder)) or sanitise_windows_filename(movie_title)
+            if fallback_name:
+                final_folder = os.path.join(staging_root, fallback_name)
     else:
         return False, "No staging root folder configured. Browse for or select a staging root folder first."
 
@@ -4088,8 +5387,61 @@ def execute_intake_import(payload, cfg):
         os.makedirs(win_long_path(final_folder), exist_ok=True)
         dest_movie_path = os.path.join(final_folder, final_name)
         already_in_place = os.path.normcase(os.path.abspath(source_path)) == os.path.normcase(os.path.abspath(dest_movie_path))
-        if not already_in_place and os.path.exists(win_long_path(dest_movie_path)):
-            return False, f"Destination movie file already exists: {dest_movie_path}"
+
+        # Detect destination collision (exact filename OR another movie video already inside final_folder)
+        existing_dst_video = None
+        if not already_in_place:
+            if os.path.exists(win_long_path(dest_movie_path)):
+                existing_dst_video = dest_movie_path
+            else:
+                other_vid = _find_primary_video_in_folder(final_folder)
+                if other_vid and os.path.normcase(os.path.abspath(other_vid)) != os.path.normcase(os.path.abspath(source_path)):
+                    existing_dst_video = other_vid
+
+        collision_res = str(payload.get("collision_resolution") or "").strip().lower()
+        if existing_dst_video:
+            if collision_res == "skip":
+                return True, f"Skipped '{movie_title or orig_name}' (both copies left untouched)."
+            if collision_res not in ("keep_source", "keep_destination"):
+                meta_in = payload.get("movie_meta") or {}
+                col_data = build_destination_collision_prompt(
+                    source_path,
+                    existing_dst_video,
+                    cfg,
+                    movie_title=movie_title or orig_name,
+                    radarr_movie_id=radarr_movie_id,
+                    quality_profile_id=meta_in.get("quality_profile_id"),
+                    context_type="intake",
+                    extra={"payload": payload},
+                )
+                if isinstance(collision_out, dict):
+                    collision_out["collision"] = col_data
+                return False, f"Destination already contains a movie copy ({os.path.basename(existing_dst_video)}) — user confirmation required."
+
+            if collision_res == "keep_destination":
+                jid = begin_job(f"Collision Resolve: {movie_title}", f"Keeping destination copy & deleting incoming loser {orig_name}...", total=1)
+                q_detail = quarantine_file(source_path, cfg)
+                clutter_count, removed_dir = _cleanup_intake_clutter_after_import(os.path.dirname(os.path.abspath(source_path)), cfg)
+                if radarr_movie_id is not None and cfg.get("radarr_url") and cfg.get("radarr_api_key"):
+                    try:
+                        _, cur_m = radarr_api_request(cfg, f"/api/v3/movie/{int(radarr_movie_id)}", method="GET", timeout=8)
+                        if isinstance(cur_m, dict) and cur_m.get("id") is not None:
+                            cur_m["path"] = os.path.normpath(final_folder)
+                            cur_m["rootFolderPath"] = os.path.normpath(staging_root or os.path.dirname(final_folder))
+                            radarr_api_request(cfg, f"/api/v3/movie/{int(radarr_movie_id)}?moveFiles=false", method="PUT", payload=cur_m, timeout=12)
+                    except Exception as exc:
+                        log_event(f"Collision Resolve: Radarr path update warning: {exc}", "WARN")
+                trigger_radarr_rescan(cfg, radarr_movie_id=radarr_movie_id, movie_title_hint=movie_title)
+                summary = f"Kept existing destination copy ({os.path.basename(existing_dst_video)}) & deleted incoming loser ({q_detail})."
+                log_event(f"Intake Collision Resolved ({movie_title}): {summary}", "INFO")
+                finish_job(jid, summary, state="completed")
+                return True, summary
+
+            if collision_res == "keep_source":
+                if is_file_locked(existing_dst_video):
+                    return False, f"Cannot replace destination loser — file is locked: {os.path.basename(existing_dst_video)}"
+                q_detail = quarantine_file(existing_dst_video, cfg)
+                log_event(f"Intake Collision Resolved ({movie_title}): Deleted destination loser ({q_detail}); moving incoming winner.", "INFO")
 
         source_folder = os.path.dirname(os.path.abspath(source_path))
         subtitles = find_matching_subtitles(source_path)
@@ -4097,6 +5449,7 @@ def execute_intake_import(payload, cfg):
         log_event(f"Intake Import started: {orig_name} -> {dest_movie_path}", "INFO")
         jid = begin_job(f"Intake Import: {movie_title}", f"Importing {orig_name} -> {final_folder}", total=1)
         if not already_in_place:
+            wait_for_radarr_idle(reason=f"Intake Import {orig_name}", movie_id=radarr_movie_id, job_id=jid, cfg=cfg, same_drive=is_same_drive(source_path, dest_movie_path), max_wait_s=180)
             _move_file_safely_cross_drive(source_path, dest_movie_path)
 
         moved_subs = 0
@@ -4137,6 +5490,21 @@ def execute_intake_import(payload, cfg):
             if reg_res.get("radarr_id"):
                 radarr_movie_id = reg_res["radarr_id"]
             reg_detail = reg_res.get("detail") or ""
+
+        # If already tracked in Radarr and moved to a new staging/library folder, update Radarr path before rescan
+        if radarr_movie_id is not None and not already_in_place and cfg.get("radarr_url") and cfg.get("radarr_api_key"):
+            try:
+                _, cur_m = radarr_api_request(cfg, f"/api/v3/movie/{int(radarr_movie_id)}", method="GET", timeout=8)
+                if isinstance(cur_m, dict) and cur_m.get("id") is not None:
+                    cur_path = os.path.normcase(os.path.abspath(cur_m.get("path") or "")) if cur_m.get("path") else ""
+                    new_path_norm = os.path.normcase(os.path.abspath(final_folder))
+                    if cur_path != new_path_norm:
+                        cur_m["path"] = os.path.normpath(final_folder)
+                        cur_m["rootFolderPath"] = os.path.normpath(staging_root or os.path.dirname(final_folder))
+                        radarr_api_request(cfg, f"/api/v3/movie/{int(radarr_movie_id)}?moveFiles=false", method="PUT", payload=cur_m, timeout=12)
+                        log_event(f"Intake Import: Updated Radarr API path for '{movie_title}' -> {final_folder}", "INFO")
+            except Exception as exc:
+                log_event(f"Intake Import: Radarr path update warning for '{movie_title}': {exc}", "WARN")
 
         radarr_res = trigger_radarr_rescan(cfg, radarr_movie_id=radarr_movie_id, movie_title_hint=movie_title)
         detail_parts = [f"Imported to {final_folder}"]
@@ -4957,10 +6325,12 @@ def _move_directory_safely(src_dir, dst_dir, overall_index=None, overall_total=N
             dst_f = os.path.join(dst_abs, fname) if rel == "." else os.path.join(dst_abs, rel, fname)
             file_pairs.append((src_f, dst_f, fsize))
 
+    moved_dst_files = [dst_f for _, dst_f, _ in file_pairs]
     same_drv = is_same_drive(src_abs, dst_abs)
     if same_drv and not os.path.exists(win_long_path(dst_abs)):
         os.makedirs(win_long_path(os.path.dirname(dst_abs)), exist_ok=True)
         shutil.move(win_long_path(src_abs), win_long_path(dst_abs))
+        enqueue_post_move_defrag_check(moved_dst_files)
         return
 
     if not same_drv:
@@ -4977,7 +6347,7 @@ def _move_directory_safely(src_dir, dst_dir, overall_index=None, overall_total=N
     for src_f, dst_f, expected_size in file_pairs:
         os.makedirs(win_long_path(os.path.dirname(dst_f)), exist_ok=True)
         if same_drv:
-            shutil.move(win_long_path(src_f), win_long_path(dst_f))
+            os.replace(win_long_path(src_f), win_long_path(dst_f))
         else:
             tmp_f = dst_f + ".rc_tmp"
             try:
@@ -5005,6 +6375,8 @@ def _move_directory_safely(src_dir, dst_dir, overall_index=None, overall_total=N
             shutil.rmtree(win_long_path(src_abs))
         except OSError:
             pass
+
+    enqueue_post_move_defrag_check(moved_dst_files)
 
 
 def bulk_move_collection(payload, cfg):
@@ -5074,6 +6446,9 @@ def bulk_move_collection(payload, cfg):
     failed = []
     moved_records = []  # Collect successfully moved movies; update Radarr API strictly AFTER external disk moves finish
     skip_zero_kb = bool(payload.get("skip_zero_kb_movies", cfg.get("skip_zero_kb_movies", True)))
+    raw_decisions = payload.get("collision_decisions") or {}
+    collision_decisions = {str(k): str(v).strip().lower() for k, v in raw_decisions.items()} if isinstance(raw_decisions, dict) else {}
+    pending_collision = None
 
     total_movies = len(movie_ids)
     jid = begin_job(
@@ -5084,68 +6459,124 @@ def bulk_move_collection(payload, cfg):
     log_event(f"Bulk Move started for '{collection_name}' via Rust rf_copy engine: {total_movies} movie(s) -> {target_root}", "INFO")
 
     # PHASE 1: Execute external file moves on disk (no Radarr DB writes during disk I/O)
-    for idx_m, mid in enumerate(movie_ids):
-        m = movies_by_id.get(mid)
-        if not m:
-            failed.append(f"Movie ID {mid} not found in Radarr")
-            update_job_progress(overall_current=idx_m + 1)
-            continue
-
-        title = m.get("title") or f"ID {mid}"
-        size_on_disk = int(m.get("sizeOnDisk") or 0)
-        src_path = os.path.normpath(m.get("path") or "")
-        folder_name = os.path.basename(src_path.rstrip("\\/")) if src_path else sanitise_windows_filename(f"{title} ({m.get('year') or ''})")
-        dst_path = os.path.normpath(os.path.join(target_root, folder_name))
-
-        if skip_zero_kb and size_on_disk <= 0:
-            actual_bytes = _get_directory_size_bytes(src_path) if (src_path and os.path.isdir(win_long_path(src_path))) else 0
-            if actual_bytes <= 0:
-                skipped_zero_kb += 1
-                update_job_progress(overall_current=idx_m + 1, status=f"Skipped 0 KB movie: {title}")
-                log_event(f"Bulk Move [{collection_name}]: Skipped 0 KB movie '{title}' (no file on disk).", "INFO")
+    try:
+        for idx_m, mid in enumerate(movie_ids):
+            if is_job_cancelled(jid):
+                log_event(f"Bulk Move [{collection_name}]: Cancelled by user after {len(moved_records)} move(s).", "WARN")
+                break
+            m = movies_by_id.get(mid)
+            if not m:
+                failed.append(f"Movie ID {mid} not found in Radarr")
+                update_job_progress(overall_current=idx_m + 1)
                 continue
 
-        if src_path and os.path.normcase(os.path.abspath(src_path)) == os.path.normcase(os.path.abspath(dst_path)):
-            already_there += 1
-            update_job_progress(overall_current=idx_m + 1, status=f"Already in destination: {title}")
-            continue
+            title = m.get("title") or f"ID {mid}"
+            size_on_disk = int(m.get("sizeOnDisk") or 0)
+            src_path = os.path.normpath(m.get("path") or "")
+            folder_name = os.path.basename(src_path.rstrip("\\/")) if src_path else sanitise_windows_filename(f"{title} ({m.get('year') or ''})")
+            dst_path = os.path.normpath(os.path.join(target_root, folder_name))
 
-        try:
-            update_job_progress(
-                status=f"Moving ({idx_m + 1}/{total_movies}): {title} -> {target_root}",
-                overall_current=idx_m,
-                current_file=title,
-                file_percent=0
-            )
-            if src_path and os.path.isdir(win_long_path(src_path)):
-                _move_directory_with_external_command(
-                    src_path,
-                    dst_path,
-                    overall_index=idx_m,
-                    overall_total=total_movies
+            if skip_zero_kb and size_on_disk <= 0:
+                actual_bytes = _get_directory_size_bytes(src_path) if (src_path and os.path.isdir(win_long_path(src_path))) else 0
+                if actual_bytes <= 0:
+                    skipped_zero_kb += 1
+                    update_job_progress(overall_current=idx_m + 1, status=f"Skipped 0 KB movie: {title}")
+                    log_event(f"Bulk Move [{collection_name}]: Skipped 0 KB movie '{title}' (no file on disk).", "INFO")
+                    continue
+
+            if src_path and os.path.normcase(os.path.abspath(src_path)) == os.path.normcase(os.path.abspath(dst_path)):
+                already_there += 1
+                update_job_progress(overall_current=idx_m + 1, status=f"Already in destination: {title}")
+                continue
+
+            # Destination collision check: compare scores & prompt like Duplicate Detection before overwriting
+            src_vid = _find_primary_video_in_folder(src_path) if (src_path and os.path.isdir(win_long_path(src_path))) else None
+            dst_vid = _find_primary_video_in_folder(dst_path) if os.path.isdir(win_long_path(dst_path)) else None
+            if src_vid and dst_vid and os.path.normcase(os.path.abspath(src_vid)) != os.path.normcase(os.path.abspath(dst_vid)):
+                dec = collision_decisions.get(str(mid), "")
+                if dec == "skip":
+                    log_event(f"Bulk Move [{collection_name}]: Skipped colliding movie '{title}' per user choice.", "INFO")
+                    update_job_progress(overall_current=idx_m + 1, status=f"Skipped collision: {title}")
+                    continue
+                if dec not in ("keep_source", "keep_destination"):
+                    pending_collision = build_destination_collision_prompt(
+                        src_vid,
+                        dst_vid,
+                        cfg,
+                        movie_title=title,
+                        radarr_movie_id=mid,
+                        quality_profile_id=m.get("qualityProfileId"),
+                        context_type="bulk_move",
+                        extra={"movie_id": mid, "collection_name": collection_name, "target_root_folder": target_root},
+                    )
+                    log_event(
+                        f"Bulk Move [{collection_name}]: Destination collision for '{title}' ({os.path.basename(dst_vid)}) — pausing for user confirmation.",
+                        "INFO",
+                    )
+                    break
+                if dec == "keep_destination":
+                    if is_file_locked(src_vid):
+                        failed.append(f"{title} (collision delete): source file is locked")
+                        update_job_progress(overall_current=idx_m + 1)
+                        continue
+                    q_det = quarantine_file(src_vid, cfg)
+                    _cleanup_intake_clutter_after_import(src_path, cfg)
+                    moved_records.append((mid, title, m, dst_path))
+                    update_job_progress(overall_current=idx_m + 1, file_percent=100)
+                    log_event(
+                        f"Bulk Move [{collection_name}]: Kept destination copy for '{title}' & deleted incoming loser ({q_det}).",
+                        "INFO",
+                    )
+                    continue
+                if dec == "keep_source":
+                    if is_file_locked(dst_vid):
+                        failed.append(f"{title} (collision replace): destination file is locked")
+                        update_job_progress(overall_current=idx_m + 1)
+                        continue
+                    q_det = quarantine_file(dst_vid, cfg)
+                    log_event(
+                        f"Bulk Move [{collection_name}]: Deleted destination loser for '{title}' ({q_det}); moving incoming winner.",
+                        "INFO",
+                    )
+
+            try:
+                wait_for_radarr_idle(reason=f"Bulk Move '{title}'", movie_id=mid, job_id=jid, cfg=cfg, same_drive=(bool(src_path) and is_same_drive(src_path, dst_path)), max_wait_s=180)
+                log_event(f"Bulk Move [{collection_name}]: Moving ({idx_m + 1}/{total_movies}) '{title}': {src_path} -> {dst_path}", "INFO")
+                update_job_progress(
+                    status=f"Moving ({idx_m + 1}/{total_movies}): {title} -> {target_root}",
+                    overall_current=idx_m,
+                    current_file=title,
+                    file_percent=0
                 )
-            moved_records.append((mid, title, m, dst_path))
-            update_job_progress(overall_current=idx_m + 1, file_percent=100)
-            log_event(f"Bulk Move [{collection_name}]: Disk move complete via Rust rf_copy engine '{title}' -> {dst_path}", "INFO")
-        except Exception as exc:
-            failed.append(f"{title} (disk move): {exc}")
-            update_job_progress(overall_current=idx_m + 1)
-            log_event(f"Bulk Move [{collection_name}] disk move failed for '{title}': {exc}", "ERROR")
-
-    # PHASE 2: Update Radarr v3 API AFTER all external disk moves have completed
-    if moved_records:
-        update_job_progress(status=f"Updating Radarr API paths for {len(moved_records)} moved movie(s)...")
-    for mid, title, m, dst_path in moved_records:
-        try:
-            m_updated = dict(m)
-            m_updated["rootFolderPath"] = target_root
-            m_updated["path"] = dst_path
-            radarr_api_request(cfg, f"/api/v3/movie/{mid}?moveFiles=false", method="PUT", payload=m_updated, timeout=12)
-            moved += 1
-            log_event(f"Bulk Move [{collection_name}]: Updated Radarr API path for '{title}' -> {dst_path}", "INFO")
-        except Exception as exc:
-            failed.append(f"{title} (Radarr API update): {exc}")
-            log_event(f"Bulk Move [{collection_name}] Radarr API update failed for '{title}': {exc}", "ERROR")
+                if src_path and os.path.isdir(win_long_path(src_path)):
+                    _move_directory_with_external_command(
+                        src_path,
+                        dst_path,
+                        overall_index=idx_m,
+                        overall_total=total_movies
+                    )
+                moved_records.append((mid, title, m, dst_path))
+                update_job_progress(overall_current=idx_m + 1, file_percent=100)
+                log_event(f"Bulk Move [{collection_name}]: Disk move complete '{title}' -> {dst_path}", "INFO")
+            except Exception as exc:
+                failed.append(f"{title} (disk move): {exc}")
+                update_job_progress(overall_current=idx_m + 1)
+                log_event(f"Bulk Move [{collection_name}] disk move failed for '{title}': {exc}", "ERROR")
+    finally:
+        # PHASE 2: Always update Radarr v3 API for every movie that successfully moved on disk
+        if moved_records:
+            update_job_progress(status=f"Updating Radarr API paths for {len(moved_records)} moved movie(s)...")
+        for mid, title, m, dst_path in moved_records:
+            try:
+                m_updated = dict(m)
+                m_updated["rootFolderPath"] = target_root
+                m_updated["path"] = dst_path
+                radarr_api_request(cfg, f"/api/v3/movie/{mid}?moveFiles=false", method="PUT", payload=m_updated, timeout=12)
+                moved += 1
+                log_event(f"Bulk Move [{collection_name}]: Updated Radarr API path for '{title}' -> {dst_path}", "INFO")
+            except Exception as exc:
+                failed.append(f"{title} (Radarr API update): {exc}")
+                log_event(f"Bulk Move [{collection_name}] Radarr API update failed for '{title}': {exc}", "ERROR")
 
     # Trigger a single consolidated Refresh/Rescan pass after all API updates complete
     if moved > 0:
@@ -5165,6 +6596,17 @@ def bulk_move_collection(payload, cfg):
             log_event(f"Could not update native collection rootFolderPath in Radarr: {exc}", "WARN")
 
     skip_note = f", {skipped_zero_kb} skipped (0 KB)" if skipped_zero_kb else ""
+    if pending_collision is not None:
+        summary = f"Destination collision for '{pending_collision['title']}' — awaiting user confirmation."
+        finish_job(jid, summary, state="warning")
+        return False, summary, {
+            "moved": moved,
+            "already_there": already_there,
+            "skipped_zero_kb": skipped_zero_kb,
+            "failed": failed,
+            "collision_detected": True,
+            "collision": pending_collision,
+        }
     summary = f"Bulk move complete for '{collection_name}': {moved} moved, {already_there} already in destination{skip_note}" + (f", {len(failed)} failed." if failed else ".")
     finish_job(jid, summary, state="completed" if not failed else "warning")
     log_event(summary, "INFO" if not failed else "WARN")
@@ -6309,11 +7751,481 @@ def evaluate_routing_preview(cfg):
         }
 
 
+def _is_bare_drive_root(path):
+    """Returns True if path is a bare Windows drive root such as 'C:\\' or '/'."""
+    norm = os.path.normpath(os.path.abspath(str(path or "").strip()))
+    drv, tail = os.path.splitdrive(norm)
+    return tail in ("", "\\", "/")
+
+
+def _validate_root_folder_move_paths(source_root, target_root):
+    src_raw = str(source_root or "").strip()
+    dst_raw = str(target_root or "").strip()
+    if not src_raw:
+        return False, "Source root folder is required.", None, None
+    if not dst_raw:
+        return False, "Destination root folder is required.", None, None
+    src_abs = os.path.normpath(os.path.abspath(src_raw))
+    dst_abs = os.path.normpath(os.path.abspath(dst_raw))
+    if _is_bare_drive_root(src_abs):
+        return False, f"Blocked: Cannot move an entire bare drive root ({src_abs}).", None, None
+    if _is_bare_drive_root(dst_abs):
+        return False, f"Blocked: Destination cannot be a bare drive root ({dst_abs}). Specify a subfolder (e.g. {dst_abs}{os.path.basename(src_abs)}).", None, None
+    if not os.path.isdir(win_long_path(src_abs)):
+        return False, f"Source root folder does not exist or is offline: {src_abs}", None, None
+    if os.path.normcase(src_abs) == os.path.normcase(dst_abs):
+        return False, "Source and destination root folders are the same.", None, None
+    try:
+        if os.path.commonpath([os.path.normcase(src_abs), os.path.normcase(dst_abs)]) == os.path.normcase(src_abs):
+            return False, "Blocked: Destination folder cannot be inside the source root folder.", None, None
+    except ValueError:
+        pass
+    dst_drv, _ = os.path.splitdrive(dst_abs)
+    dst_anchor = (dst_drv + os.sep) if dst_drv else os.path.dirname(dst_abs)
+    if not os.path.isdir(dst_anchor):
+        return False, f"Destination drive ({dst_drv or dst_anchor}) is offline or disconnected.", None, None
+    return True, "", src_abs, dst_abs
+
+
+def preview_root_folder_move(payload, cfg):
+    """Dry-run pre-flight check for relocating an entire root folder to another drive/path."""
+    ok_p, err_p, src_abs, dst_abs = _validate_root_folder_move_paths(
+        payload.get("source_root"), payload.get("target_root")
+    )
+    if not ok_p:
+        return {"ok": False, "can_proceed": False, "message": err_p}
+
+    same_drv = is_same_drive(src_abs, dst_abs)
+    target_exists = os.path.isdir(win_long_path(dst_abs))
+
+    total_bytes = 0
+    file_count = 0
+    top_entries = 0
+    locked_files = []
+    try:
+        with os.scandir(win_long_path(src_abs)) as it:
+            top_entries = sum(1 for _ in it)
+    except OSError:
+        top_entries = 0
+
+    for root, _, files in os.walk(win_long_path(src_abs)):
+        for fname in files:
+            fpath = os.path.join(root, fname)
+            file_count += 1
+            try:
+                total_bytes += os.path.getsize(fpath)
+            except OSError:
+                pass
+            if len(locked_files) < 10 and is_file_locked(fpath):
+                locked_files.append(fname)
+
+    dst_drv, _ = os.path.splitdrive(dst_abs)
+    dst_anchor = (dst_drv + os.sep) if dst_drv else os.path.dirname(dst_abs)
+    try:
+        usage = shutil.disk_usage(dst_anchor)
+        free_bytes = usage.free
+    except OSError as exc:
+        return {"ok": False, "can_proceed": False, "message": f"Cannot inspect destination drive: {exc}"}
+
+    needed_bytes = 0 if same_drv else (total_bytes + CROSS_DRIVE_FREE_BUFFER_BYTES)
+    has_space = same_drv or (free_bytes >= needed_bytes)
+
+    src_norm = os.path.normcase(src_abs)
+    radarr_connected = False
+    radarr_movie_count = 0
+    radarr_collection_count = 0
+    old_radarr_root_id = None
+    target_registered_in_radarr = False
+
+    if cfg.get("radarr_url") and cfg.get("radarr_api_key"):
+        try:
+            _, r_roots = radarr_api_request(cfg, "/api/v3/rootfolder", method="GET", timeout=10)
+            radarr_connected = True
+            for rf in (r_roots or []):
+                rp = os.path.normcase(os.path.normpath(os.path.abspath(rf.get("path") or ""))) if rf.get("path") else ""
+                if rp == src_norm:
+                    old_radarr_root_id = rf.get("id")
+                if rp == os.path.normcase(dst_abs):
+                    target_registered_in_radarr = True
+            _, r_movies = radarr_api_request(cfg, "/api/v3/movie", method="GET", timeout=20)
+            for m in (r_movies or []):
+                mp = m.get("path") or ""
+                if not mp:
+                    continue
+                try:
+                    if os.path.commonpath([os.path.normcase(os.path.abspath(mp)), src_norm]) == src_norm:
+                        radarr_movie_count += 1
+                except ValueError:
+                    continue
+            _, r_colls = radarr_api_request(cfg, "/api/v3/collection", method="GET", timeout=15)
+            for c in (r_colls or []):
+                cp = c.get("rootFolderPath") or ""
+                if cp and os.path.normcase(os.path.normpath(os.path.abspath(cp))) == src_norm:
+                    radarr_collection_count += 1
+        except Exception as exc:
+            log_event(f"Root move preview: Radarr API query warning: {exc}", "WARN")
+
+    custom_coll_count = sum(
+        1 for cc in (cfg.get("custom_collections") or [])
+        if cc.get("root_folder") and os.path.normcase(os.path.abspath(cc["root_folder"])) == src_norm
+    )
+
+    routing_rule_count = 0
+    try:
+        for rule in get_routing_rules():
+            tr = rule.get("target_root") or ""
+            if tr and os.path.normcase(os.path.abspath(tr)) == src_norm:
+                routing_rule_count += 1
+    except Exception:
+        pass
+
+    warnings = []
+    if target_exists:
+        warnings.append("Destination folder already exists on disk — contents will be merged.")
+    if locked_files:
+        warnings.append(f"{len(locked_files)} locked file(s) detected (e.g. {', '.join(locked_files[:3])}) — close active apps/torrents first.")
+    if not radarr_connected and cfg.get("radarr_url"):
+        warnings.append("Radarr is currently unreachable — disk move will succeed, but Radarr paths will not be updated automatically.")
+    elif radarr_connected:
+        r_act = query_radarr_active_jobs(cfg=cfg, force=True)
+        if r_act.get("moving"):
+            warnings.append(f"Radarr is currently active ({r_act.get('summary') or 'moving/importing'}) — the move will wait automatically until Radarr finishes.")
+    if not has_space:
+        need_gb = round(needed_bytes / (1024 ** 3), 2)
+        have_gb = round(free_bytes / (1024 ** 3), 2)
+        warnings.append(f"Insufficient free space on {dst_drv or dst_abs}: need {need_gb} GB (incl. safety buffer), only {have_gb} GB free.")
+
+    return {
+        "ok": True,
+        "can_proceed": bool(has_space),
+        "message": "Pre-flight check passed — ready to move root folder." if has_space else warnings[-1],
+        "preview": {
+            "source_root": src_abs,
+            "target_root": dst_abs,
+            "source_drive": get_drive_label(src_abs),
+            "target_drive": get_drive_label(dst_abs),
+            "same_drive": same_drv,
+            "target_exists": target_exists,
+            "top_entries": top_entries,
+            "file_count": file_count,
+            "total_bytes": total_bytes,
+            "total_gb": round(total_bytes / (1024 ** 3), 2),
+            "free_gb": round(free_bytes / (1024 ** 3), 2),
+            "needed_gb": round(needed_bytes / (1024 ** 3), 2),
+            "has_space": has_space,
+            "radarr_connected": radarr_connected,
+            "radarr_movie_count": radarr_movie_count,
+            "radarr_collection_count": radarr_collection_count,
+            "old_radarr_root_id": old_radarr_root_id,
+            "target_registered_in_radarr": target_registered_in_radarr,
+            "custom_collection_count": custom_coll_count,
+            "routing_rule_count": routing_rule_count,
+            "locked_files": locked_files,
+            "warnings": warnings,
+        },
+    }
+
+
+def _update_companion_config_after_root_move(src_abs, dst_abs, remove_old=True):
+    """Rewrites Radarr Companion's local config & SQLite routing_rules from src_abs -> dst_abs."""
+    src_norm = os.path.normcase(src_abs)
+    dst_norm = os.path.normcase(dst_abs)
+    cfg = load_config()
+
+    def _replace_list(items, keep_old=False):
+        out = []
+        seen = set()
+        for it in (items or []):
+            s = str(it or "").strip()
+            if not s:
+                continue
+            sn = os.path.normcase(os.path.normpath(os.path.abspath(s)))
+            if sn == src_norm:
+                if keep_old and sn not in seen:
+                    seen.add(sn)
+                    out.append(s)
+                if dst_norm not in seen:
+                    seen.add(dst_norm)
+                    out.append(dst_abs)
+            else:
+                if sn not in seen:
+                    seen.add(sn)
+                    out.append(s)
+        return out
+
+    cfg["library_folders"] = _replace_list(cfg.get("library_folders"), keep_old=not remove_old)
+    if dst_norm not in {os.path.normcase(os.path.abspath(x)) for x in cfg["library_folders"]}:
+        cfg["library_folders"].append(dst_abs)
+    cfg["ignored_folders"] = _replace_list(cfg.get("ignored_folders"), keep_old=False)
+    cfg["ignored_missing_folders"] = _replace_list(cfg.get("ignored_missing_folders"), keep_old=False)
+
+    stg = str(cfg.get("staging_folder") or "").strip()
+    if stg and os.path.normcase(os.path.abspath(stg)) == src_norm:
+        cfg["staging_folder"] = dst_abs
+
+    ccs = list(cfg.get("custom_collections") or [])
+    for cc in ccs:
+        rf = str(cc.get("root_folder") or "").strip()
+        if rf and os.path.normcase(os.path.abspath(rf)) == src_norm:
+            cc["root_folder"] = dst_abs
+    cfg["custom_collections"] = ccs
+    save_config(cfg)
+
+    with DB_LOCK:
+        conn = _get_db_conn()
+        try:
+            rows = conn.execute("SELECT id, target_root FROM routing_rules").fetchall()
+            for r in rows:
+                tr = str(r["target_root"] or "").strip()
+                if tr and os.path.normcase(os.path.abspath(tr)) == src_norm:
+                    conn.execute("UPDATE routing_rules SET target_root = ? WHERE id = ?", (dst_abs, r["id"]))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def execute_root_folder_move(payload, cfg):
+    """
+    Safely relocates an entire root folder to another drive/path:
+      1) Validates paths and target drive free space,
+      2) Registers destination root in Radarr v3 (if connected),
+      3) Moves all movie folders/files using instant same-drive rename or rf_copy/CopyFileExW,
+      4) Updates all affected Radarr movie paths, native collections, local config, and routing rules,
+      5) Optionally removes the old empty root folder from disk & Radarr when 0 failures occur.
+    """
+    ok_p, err_p, src_abs, dst_abs = _validate_root_folder_move_paths(
+        payload.get("source_root"), payload.get("target_root")
+    )
+    if not ok_p:
+        return False, err_p, {}
+
+    remove_old_root = bool(payload.get("remove_old_root", True))
+    same_drv = is_same_drive(src_abs, dst_abs)
+    src_norm = os.path.normcase(src_abs)
+
+    # Free-space pre-check for cross-drive moves
+    if not same_drv:
+        total_bytes = _get_directory_size_bytes(src_abs)
+        dst_drv, _ = os.path.splitdrive(dst_abs)
+        dst_anchor = (dst_drv + os.sep) if dst_drv else os.path.dirname(dst_abs)
+        usage = shutil.disk_usage(dst_anchor)
+        if usage.free < (total_bytes + CROSS_DRIVE_FREE_BUFFER_BYTES):
+            need_gb = round((total_bytes + CROSS_DRIVE_FREE_BUFFER_BYTES) / (1024 ** 3), 2)
+            have_gb = round(usage.free / (1024 ** 3), 2)
+            return False, f"Insufficient free space on {dst_drv or dst_abs} (Need {need_gb} GB, Free {have_gb} GB).", {}
+
+    # Gather top-level entries
+    try:
+        entries = sorted(list(os.scandir(win_long_path(src_abs))), key=lambda e: e.name.lower())
+    except OSError as exc:
+        return False, f"Cannot list source root folder: {exc}", {}
+
+    total_entries = len(entries)
+    jid = begin_job(
+        f"Move Root Folder: {os.path.basename(src_abs)}",
+        f"Moving {total_entries} item(s) from {src_abs} -> {dst_abs}...",
+        total=max(1, total_entries),
+    )
+    log_event(f"Root Folder Move started: {src_abs} -> {dst_abs} ({total_entries} top-level item(s), same_drive={same_drv})", "INFO")
+
+    # Fetch Radarr state upfront (best-effort)
+    radarr_movies = []
+    radarr_colls = []
+    old_radarr_root_id = None
+    target_registered = False
+    radarr_ready = False
+    if cfg.get("radarr_url") and cfg.get("radarr_api_key"):
+        try:
+            _, r_roots = radarr_api_request(cfg, "/api/v3/rootfolder", method="GET", timeout=10)
+            radarr_ready = True
+            for rf in (r_roots or []):
+                rp = os.path.normcase(os.path.normpath(os.path.abspath(rf.get("path") or ""))) if rf.get("path") else ""
+                if rp == src_norm:
+                    old_radarr_root_id = rf.get("id")
+                if rp == os.path.normcase(dst_abs):
+                    target_registered = True
+            _, all_movies = radarr_api_request(cfg, "/api/v3/movie", method="GET", timeout=20)
+            for m in (all_movies or []):
+                mp = m.get("path") or ""
+                if mp:
+                    try:
+                        if os.path.commonpath([os.path.normcase(os.path.abspath(mp)), src_norm]) == src_norm:
+                            radarr_movies.append(m)
+                    except ValueError:
+                        continue
+            _, all_colls = radarr_api_request(cfg, "/api/v3/collection", method="GET", timeout=15)
+            for c in (all_colls or []):
+                cp = c.get("rootFolderPath") or ""
+                if cp and os.path.normcase(os.path.normpath(os.path.abspath(cp))) == src_norm:
+                    radarr_colls.append(c)
+        except Exception as exc:
+            log_event(f"Root Folder Move: Radarr API query warning: {exc}", "WARN")
+
+    moved_count = 0
+    failed = []
+    cancelled = False
+
+    try:
+        with track_peer_disk_op("move_root", [src_abs, dst_abs], detail=f"Moving root {os.path.basename(src_abs)} -> {dst_abs}"):
+            wait_for_radarr_idle(reason=f"Move Root Folder {os.path.basename(src_abs)}", job_id=jid, cfg=cfg, same_drive=same_drv, max_wait_s=180)
+            if same_drv and not os.path.exists(win_long_path(dst_abs)):
+                # Instant same-volume folder rename
+                os.makedirs(win_long_path(os.path.dirname(dst_abs)), exist_ok=True)
+                shutil.move(win_long_path(src_abs), win_long_path(dst_abs))
+                moved_count = total_entries
+                update_job_progress(overall_current=max(1, total_entries), overall_percent=95, status=f"Renamed root folder to {dst_abs}")
+                # Queue post-move anti-fragmentation check for moved videos on HDDs
+                moved_vids = []
+                for r_dir, _, r_files in os.walk(win_long_path(dst_abs)):
+                    for rf in r_files:
+                        if os.path.splitext(rf)[1].lower() in VIDEO_EXTENSIONS:
+                            moved_vids.append(os.path.join(r_dir, rf))
+                enqueue_post_move_defrag_check(moved_vids)
+            else:
+                os.makedirs(win_long_path(dst_abs), exist_ok=True)
+                if radarr_ready and not target_registered:
+                    try:
+                        radarr_api_request(cfg, "/api/v3/rootfolder", method="POST", payload={"path": dst_abs}, timeout=12)
+                        target_registered = True
+                        log_event(f"Root Folder Move: Registered destination root in Radarr -> {dst_abs}", "INFO")
+                    except Exception as exc:
+                        log_event(f"Root Folder Move: Could not pre-register Radarr root folder: {exc}", "WARN")
+
+                for idx, entry in enumerate(entries):
+                    if is_job_cancelled(jid):
+                        cancelled = True
+                        log_event(f"Root Folder Move: Cancelled by user after {moved_count}/{total_entries} item(s).", "WARN")
+                        break
+                    src_item = os.path.join(src_abs, entry.name)
+                    dst_item = os.path.join(dst_abs, entry.name)
+                    update_job_progress(
+                        status=f"Moving ({idx + 1}/{total_entries}): {entry.name} -> {dst_abs}",
+                        overall_current=idx,
+                        current_file=entry.name,
+                        file_percent=0,
+                    )
+                    update_peer_disk_op(
+                        detail=f"Moving root item ({idx + 1}/{total_entries}): {entry.name}",
+                        progress=int((idx / max(1, total_entries)) * 100),
+                    )
+                    try:
+                        if entry.is_dir():
+                            _move_directory_with_external_command(src_item, dst_item, overall_index=idx, overall_total=total_entries)
+                        else:
+                            if is_file_locked(src_item):
+                                raise OSError(f"File is locked: {entry.name}")
+                            if same_drv:
+                                os.replace(win_long_path(src_item), win_long_path(dst_item))
+                            else:
+                                tmp_f = dst_item + ".rc_tmp"
+                                copy_file_with_progress(src_item, tmp_f, label=entry.name, job_id=jid)
+                                if os.path.getsize(win_long_path(tmp_f)) != os.path.getsize(win_long_path(src_item)):
+                                    os.remove(win_long_path(tmp_f))
+                                    raise OSError(f"Size verification mismatch for {entry.name}")
+                                os.replace(win_long_path(tmp_f), win_long_path(dst_item))
+                                os.remove(win_long_path(src_item))
+                            enqueue_post_move_defrag_check([dst_item])
+                        moved_count += 1
+                        update_job_progress(overall_current=idx + 1, file_percent=100)
+                        log_event(f"Root Folder Move: Moved ({idx + 1}/{total_entries}) '{entry.name}' -> {dst_item}", "INFO")
+                    except Exception as exc:
+                        failed.append(f"{entry.name}: {exc}")
+                        log_event(f"Root Folder Move: Failed '{entry.name}': {exc}", "ERROR")
+                        update_job_progress(overall_current=idx + 1)
+    finally:
+        # Ensure destination root exists in Radarr (especially after instant same-drive rename)
+        if radarr_ready and not target_registered and os.path.isdir(win_long_path(dst_abs)):
+            try:
+                radarr_api_request(cfg, "/api/v3/rootfolder", method="POST", payload={"path": dst_abs}, timeout=12)
+                target_registered = True
+            except Exception as exc:
+                log_event(f"Root Folder Move: Radarr root registration warning: {exc}", "WARN")
+
+        # Update Radarr v3 API paths for every movie whose folder moved to dst_abs
+        updated_movies = 0
+        if radarr_ready and radarr_movies:
+            update_job_progress(status=f"Updating Radarr API paths for up to {len(radarr_movies)} movie(s)...")
+            for m in radarr_movies:
+                mid = m.get("id")
+                old_mp = os.path.normpath(os.path.abspath(m.get("path") or ""))
+                try:
+                    rel = os.path.relpath(old_mp, src_abs)
+                except ValueError:
+                    continue
+                new_mp = os.path.normpath(os.path.join(dst_abs, rel))
+                # Update only if new_mp exists OR (old_mp is gone and nothing failed/cancelled)
+                if os.path.exists(win_long_path(new_mp)) or (not os.path.exists(win_long_path(old_mp)) and not failed and not cancelled):
+                    try:
+                        m_upd = dict(m)
+                        m_upd["rootFolderPath"] = dst_abs
+                        m_upd["path"] = new_mp
+                        radarr_api_request(cfg, f"/api/v3/movie/{mid}?moveFiles=false", method="PUT", payload=m_upd, timeout=12)
+                        updated_movies += 1
+                    except Exception as exc:
+                        failed.append(f"Radarr API ({m.get('title', mid)}): {exc}")
+                        log_event(f"Root Folder Move: Radarr API update failed for '{m.get('title', mid)}': {exc}", "ERROR")
+
+        # Update native Radarr collections when move completed cleanly
+        updated_colls = 0
+        if radarr_ready and radarr_colls and not failed and not cancelled:
+            for c in radarr_colls:
+                try:
+                    c_upd = dict(c)
+                    c_upd["rootFolderPath"] = dst_abs
+                    radarr_api_request(cfg, f"/api/v3/collection/{c['id']}", method="PUT", payload=c_upd, timeout=10)
+                    updated_colls += 1
+                except Exception as exc:
+                    log_event(f"Root Folder Move: Collection root update warning: {exc}", "WARN")
+
+        if radarr_ready and updated_movies > 0:
+            trigger_radarr_rescan(cfg, radarr_movie_id=None)
+
+        clean_complete = (len(failed) == 0) and (not cancelled)
+        _update_companion_config_after_root_move(src_abs, dst_abs, remove_old=clean_complete)
+
+        removed_old_disk = False
+        removed_old_radarr = False
+        if remove_old_root and clean_complete:
+            if os.path.isdir(win_long_path(src_abs)):
+                try:
+                    if len(os.listdir(win_long_path(src_abs))) == 0:
+                        os.rmdir(win_long_path(src_abs))
+                        removed_old_disk = True
+                except OSError as exc:
+                    log_event(f"Root Folder Move: Could not remove old empty folder {src_abs}: {exc}", "WARN")
+            if radarr_ready and old_radarr_root_id is not None:
+                try:
+                    radarr_api_request(cfg, f"/api/v3/rootfolder/{int(old_radarr_root_id)}", method="DELETE", timeout=10)
+                    removed_old_radarr = True
+                except Exception as exc:
+                    log_event(f"Root Folder Move: Could not remove old Radarr root folder ID {old_radarr_root_id}: {exc}", "WARN")
+
+    status_label = "Cancelled" if cancelled else ("Completed" if not failed else "Completed with warnings")
+    summary = (
+        f"Root folder move {status_label.lower()}: {moved_count}/{total_entries} item(s) moved to {dst_abs} | "
+        f"Radarr: {updated_movies} movie(s), {updated_colls} collection(s) updated"
+        + (f" | {len(failed)} failed" if failed else "")
+        + "."
+    )
+    finish_job(jid, summary, state="completed" if (not failed and not cancelled) else "warning")
+    log_event(summary, "INFO" if (not failed and not cancelled) else "WARN")
+    return (not failed and not cancelled), summary, {
+        "moved_count": moved_count,
+        "total_entries": total_entries,
+        "updated_movies": updated_movies,
+        "updated_collections": updated_colls,
+        "removed_old_disk": removed_old_disk,
+        "removed_old_radarr": removed_old_radarr,
+        "failed": failed,
+        "cancelled": cancelled,
+    }
+
+
 def apply_routing_moves(payload, cfg):
     """Applies one or more routing moves by grouping movie IDs per target_root via bulk_move_collection."""
     items = payload.get("items") or []
     if not items:
-        return False, "No movies selected to move."
+        return False, "No movies selected to move.", {}
     by_root = defaultdict(list)
     for it in items:
         mid = it.get("movie_id")
@@ -6321,11 +8233,12 @@ def apply_routing_moves(payload, cfg):
         if str(mid).isdigit() and troot:
             by_root[os.path.normpath(troot)].append(int(mid))
     if not by_root:
-        return False, "No valid movie/target pairs supplied."
+        return False, "No valid movie/target pairs supplied.", {}
 
     total_moved = 0
     total_skipped_zero = 0
     errors = []
+    collision_decisions = payload.get("collision_decisions") or {}
     for troot, mids in by_root.items():
         ok, msg, detail = bulk_move_collection({
             "collection_name": f"Routing Flow -> {os.path.basename(troot) or troot}",
@@ -6333,16 +8246,21 @@ def apply_routing_moves(payload, cfg):
             "movie_ids": mids,
             "target_root_folder": troot,
             "create_if_missing": True,
-            "skip_zero_kb_movies": cfg.get("skip_zero_kb_movies", True)
+            "skip_zero_kb_movies": cfg.get("skip_zero_kb_movies", True),
+            "collision_decisions": collision_decisions
         }, cfg)
         total_moved += int(detail.get("moved", 0))
         total_skipped_zero += int(detail.get("skipped_zero_kb", 0))
+        if detail.get("collision_detected") and detail.get("collision"):
+            col = dict(detail["collision"])
+            col["context_type"] = "routing"
+            return False, msg, {"collision_detected": True, "collision": col, "moved": total_moved}
         if not ok:
             errors.append(msg)
 
     skip_txt = f", {total_skipped_zero} skipped (0 KB)" if total_skipped_zero else ""
     summary = f"Routing apply complete: {total_moved} movie(s) moved{skip_txt}" + (f" | Warnings: {'; '.join(errors)}" if errors else ".")
-    return (len(errors) == 0), summary
+    return (len(errors) == 0), summary, {"moved": total_moved, "skipped_zero_kb": total_skipped_zero}
 
 
 # --- LIBRARY MAINTENANCE MODULE (SPINNING HDD MOVIE DEFRAG VIA SYSINTERNALS CONTIG) ---
@@ -6934,6 +8852,365 @@ def stop_maintenance_run():
     return True, "Stop requested. Will finish the current item and halt cleanly."
 
 
+# --- POST-MOVE FRAGMENTATION CHECK, AUTO-CONTIG & FREE-SPACE CONSOLIDATION (DEFRAG /X) ---
+POST_MOVE_DEFRAG_MIN_BYTES = 500 * 1024 * 1024  # 500 MiB threshold
+POST_MOVE_DEFRAG_FRAG_THRESHOLD = 2             # Defrag if fragments > 2
+DEFRAG_X_COOLDOWN_SECONDS = 7 * 24 * 3600       # 7-day per-drive cooldown for auto defrag /X
+DEFRAG_X_MIN_FREE_PCT = 10.0                    # Require >= 10% free space for auto defrag /X
+
+_POST_MOVE_DEFRAG_LOCK = threading.Lock()
+_POST_MOVE_DEFRAG_QUEUE = []
+_POST_MOVE_DEFRAG_EVENT = threading.Event()
+_POST_MOVE_DEFRAG_WORKER_STARTED = False
+POST_MOVE_DEFRAG_STATE = {
+    "active": False,
+    "queued": 0,
+    "current_file": "",
+    "current_drive": "",
+    "last_result": "",
+    "admin_warning": "",
+    "defrag_x_active": False,
+    "defrag_x_drive": "",
+}
+
+
+def get_file_fragment_count(file_path, contig_exe=None):
+    """
+    Returns the exact NTFS extent (fragment) count for file_path using Windows
+    DeviceIoControl(FSCTL_GET_RETRIEVAL_POINTERS) (<1 ms, zero subprocess overhead),
+    falling back to Contig64.exe -a if needed. Returns None if unavailable.
+    """
+    if os.name != "nt" or not file_path or not os.path.isfile(win_long_path(file_path)):
+        return None
+    try:
+        k32 = ctypes.windll.kernel32
+        GENERIC_READ = 0x80000000
+        FILE_SHARE_READ = 0x00000001
+        FILE_SHARE_WRITE = 0x00000002
+        FILE_SHARE_DELETE = 0x00000004
+        OPEN_EXISTING = 3
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+        FSCTL_GET_RETRIEVAL_POINTERS = 0x00090073
+        ERROR_MORE_DATA = 234
+
+        h = k32.CreateFileW(
+            win_long_path(file_path),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            0,
+            None,
+        )
+        if not h or h == INVALID_HANDLE_VALUE:
+            raise OSError("CreateFileW failed")
+        try:
+            start_vcn = ctypes.c_int64(0)
+            out_size = 16384  # Room for ~1000 extents per call
+            out_buf = ctypes.create_string_buffer(out_size)
+            bytes_ret = wintypes.DWORD(0)
+            total_extents = 0
+            # Cap iterations so a pathologically fragmented file still resolves in <10 ms
+            for _ in range(32):
+                ok = k32.DeviceIoControl(
+                    h,
+                    FSCTL_GET_RETRIEVAL_POINTERS,
+                    ctypes.byref(start_vcn),
+                    ctypes.sizeof(start_vcn),
+                    out_buf,
+                    out_size,
+                    ctypes.byref(bytes_ret),
+                    None,
+                )
+                err = k32.GetLastError() if not ok else 0
+                if not ok and err != ERROR_MORE_DATA:
+                    break
+                if bytes_ret.value < 16:
+                    break
+                # RETRIEVAL_POINTERS_BUFFER: DWORD ExtentCount (4), pad (4), LARGE_INTEGER StartingVcn (8), Extents[(NextVcn: q, Lcn: q)...]
+                ext_count = int.from_bytes(out_buf.raw[0:4], "little", signed=False)
+                if ext_count == 0:
+                    break
+                # Count non-sparse extents (Lcn != -1)
+                last_next_vcn = start_vcn.value
+                for idx in range(ext_count):
+                    off = 16 + idx * 16
+                    if off + 16 > bytes_ret.value:
+                        break
+                    next_vcn = int.from_bytes(out_buf.raw[off:off + 8], "little", signed=True)
+                    lcn = int.from_bytes(out_buf.raw[off + 8:off + 16], "little", signed=True)
+                    if lcn != -1:
+                        total_extents += 1
+                    last_next_vcn = next_vcn
+                if ok:
+                    return max(1, total_extents)
+                start_vcn = ctypes.c_int64(last_next_vcn)
+            if total_extents > 0:
+                return total_extents
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        pass
+
+    # Fallback: Contig64.exe -a -nobanner
+    if contig_exe and os.path.isfile(contig_exe):
+        try:
+            proc = subprocess.run(
+                [contig_exe, "-a", "-nobanner", "-accepteula", file_path],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            txt = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            m = re.search(r"is in\s+(\d+)\s+fragment", txt, re.IGNORECASE)
+            if m:
+                return int(m.group(1))
+            if re.search(r"is defragmented|is contiguous|1 fragment", txt, re.IGNORECASE):
+                return 1
+        except Exception:
+            pass
+    return None
+
+
+def _is_confirmed_spinning_hdd(drive_letter, cfg):
+    """Fail-safe HDD check: returns True ONLY for confirmed spinning HDDs (never SSD or Unknown)."""
+    drv = str(drive_letter or "").strip().upper()
+    if len(drv) >= 2 and drv[1] == ":":
+        drv = drv[:2]
+    else:
+        return False
+    overrides = cfg.get("maintenance_drive_overrides") or {}
+    if drv in overrides:
+        return str(overrides[drv]).strip().upper() == "HDD"
+    media_map = detect_windows_drive_media_types(force_refresh=False)
+    return str(media_map.get(drv) or "Unknown").strip().upper() == "HDD"
+
+
+def start_free_space_consolidation(drive_letter, cfg=None, trigger_source="manual"):
+    """
+    Runs Windows built-in `defrag.exe <X:> /X /U /V` to consolidate free space on a confirmed
+    spinning HDD so future movies land contiguously.
+    Enforces all 4 guardrails:
+      1) Confirmed spinning HDD only (strictly skips SSD and Unknown),
+      2) For trigger_source='auto': >= 10% free space on the drive,
+      3) For trigger_source='auto': 7-day per-drive cooldown persisted in SQLite config,
+      4) Administrator privileges (warns cleanly if not elevated).
+    """
+    if cfg is None:
+        cfg = load_config()
+    drv_raw, _ = os.path.splitdrive(str(drive_letter or "").strip())
+    drv = (drv_raw or str(drive_letter or "").strip()[:2]).upper()
+    if len(drv) != 2 or not drv[0].isalpha() or drv[1] != ":":
+        return False, f"Invalid drive letter: {drive_letter}"
+
+    if not _is_confirmed_spinning_hdd(drv, cfg):
+        return False, f"Blocked: {drv} is not a confirmed spinning HDD (SSD and Unknown drives are strictly skipped)."
+
+    if not is_windows_admin():
+        warn_msg = (
+            f"Free-space consolidation (defrag {drv} /X) requires Administrator privileges. "
+            f"Re-launch Radarr Companion as Administrator or run 'defrag {drv} /X /U /V' in an elevated terminal."
+        )
+        with _POST_MOVE_DEFRAG_LOCK:
+            POST_MOVE_DEFRAG_STATE["admin_warning"] = warn_msg
+        log_event(warn_msg, "WARN")
+        return False, warn_msg
+
+    win_defrag = resolve_windows_defrag_executable()
+    if not win_defrag:
+        return False, "Windows defrag.exe was not found on this system."
+
+    # Check free space percentage
+    try:
+        usage = shutil.disk_usage(drv + "\\")
+        free_pct = (usage.free / usage.total) * 100.0 if usage.total > 0 else 0.0
+    except OSError as exc:
+        return False, f"Cannot inspect drive {drv}: {exc}"
+
+    if trigger_source == "auto":
+        if free_pct < DEFRAG_X_MIN_FREE_PCT:
+            msg = f"Auto defrag {drv} /X skipped: only {free_pct:.1f}% free (requires >= {DEFRAG_X_MIN_FREE_PCT:.0f}%)."
+            log_event(msg, "INFO")
+            return False, msg
+        last_runs = dict(cfg.get("defrag_x_last_runs") or {})
+        last_ts = float(last_runs.get(drv) or 0.0)
+        elapsed = time.time() - last_ts
+        if last_ts > 0 and elapsed < DEFRAG_X_COOLDOWN_SECONDS:
+            rem_days = (DEFRAG_X_COOLDOWN_SECONDS - elapsed) / 86400.0
+            msg = f"Auto defrag {drv} /X skipped: 7-day cooldown active ({rem_days:.1f} days remaining)."
+            log_event(msg, "INFO")
+            return False, msg
+
+    with _POST_MOVE_DEFRAG_LOCK:
+        if POST_MOVE_DEFRAG_STATE["defrag_x_active"]:
+            return False, f"Free-space consolidation is already running on {POST_MOVE_DEFRAG_STATE['defrag_x_drive']}."
+        POST_MOVE_DEFRAG_STATE["defrag_x_active"] = True
+        POST_MOVE_DEFRAG_STATE["defrag_x_drive"] = drv
+        POST_MOVE_DEFRAG_STATE["admin_warning"] = ""
+
+    def _run_defrag_x():
+        try:
+            wait_for_radarr_idle(reason=f"Free-space consolidation ({drv} /X)", same_drive=False, include_scans=False, max_wait_s=600)
+            wait_for_peer_drive_idle([drv], reason=f"Free-space consolidation ({drv} /X)", max_wait_s=900)
+            log_event(f"Starting free-space consolidation ({trigger_source}): defrag {drv} /X /U /V (free: {free_pct:.1f}%)", "INFO")
+            with track_peer_disk_op("defrag_x", [drv], detail=f"Consolidating free space on {drv} (defrag /X)"):
+                proc = subprocess.run(
+                    [win_defrag, drv, "/X", "/U", "/V"],
+                    capture_output=True,
+                    text=True,
+                    timeout=14400,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            # Persist 7-day cooldown timestamp regardless of partial success so we never loop
+            try:
+                latest_cfg = load_config()
+                runs = dict(latest_cfg.get("defrag_x_last_runs") or {})
+                runs[drv] = time.time()
+                latest_cfg["defrag_x_last_runs"] = runs
+                save_config(latest_cfg)
+            except Exception as save_exc:
+                log_event(f"Could not persist defrag /X timestamp for {drv}: {save_exc}", "WARN")
+
+            if proc.returncode == 0:
+                res_msg = f"Free-space consolidation completed on {drv} (defrag /X)."
+                log_event(res_msg, "INFO")
+            else:
+                res_msg = f"defrag {drv} /X exited with code {proc.returncode}."
+                log_event(res_msg, "WARN")
+            with _POST_MOVE_DEFRAG_LOCK:
+                POST_MOVE_DEFRAG_STATE["last_result"] = res_msg
+        except Exception as exc:
+            log_event(f"Free-space consolidation error on {drv}: {exc}", "WARN")
+            with _POST_MOVE_DEFRAG_LOCK:
+                POST_MOVE_DEFRAG_STATE["last_result"] = f"defrag {drv} /X failed: {exc}"
+        finally:
+            with _POST_MOVE_DEFRAG_LOCK:
+                POST_MOVE_DEFRAG_STATE["defrag_x_active"] = False
+                POST_MOVE_DEFRAG_STATE["defrag_x_drive"] = ""
+
+    threading.Thread(target=_run_defrag_x, name=f"rc_defrag_x_{drv[0]}", daemon=True).start()
+    return True, f"Started free-space consolidation on spinning HDD {drv} (defrag {drv} /X)."
+
+
+def _post_move_defrag_worker():
+    """Single background daemon thread that checks newly moved HDD movie files and runs Contig if >2 fragments."""
+    while True:
+        _POST_MOVE_DEFRAG_EVENT.wait(timeout=5.0)
+        while True:
+            with _POST_MOVE_DEFRAG_LOCK:
+                if not _POST_MOVE_DEFRAG_QUEUE:
+                    POST_MOVE_DEFRAG_STATE["active"] = False
+                    POST_MOVE_DEFRAG_STATE["queued"] = 0
+                    POST_MOVE_DEFRAG_STATE["current_file"] = ""
+                    POST_MOVE_DEFRAG_STATE["current_drive"] = ""
+                    _POST_MOVE_DEFRAG_EVENT.clear()
+                    break
+                fpath = _POST_MOVE_DEFRAG_QUEUE.pop(0)
+                POST_MOVE_DEFRAG_STATE["queued"] = len(_POST_MOVE_DEFRAG_QUEUE)
+
+            try:
+                if not COPY_ENGINE_CONFIG.get("post_move_auto_contig", True):
+                    continue
+                if not fpath or not os.path.isfile(win_long_path(fpath)):
+                    continue
+                ext = os.path.splitext(fpath)[1].lower()
+                if ext not in VIDEO_EXTENSIONS:
+                    continue
+                fsize = os.path.getsize(win_long_path(fpath))
+                if fsize < POST_MOVE_DEFRAG_MIN_BYTES:
+                    continue
+
+                drv, _ = os.path.splitdrive(os.path.abspath(fpath))
+                drv = drv.upper()
+                if not drv:
+                    continue
+                cfg = load_config()
+                if not _is_confirmed_spinning_hdd(drv, cfg):
+                    continue
+
+                # Wait while any active move/copy is in flight so background Contig never competes with moves
+                while True:
+                    with ACTIVE_TRANSFER_LOCK:
+                        has_transfer = bool(ACTIVE_TRANSFER_PATHS)
+                    if not has_transfer:
+                        break
+                    time.sleep(2.0)
+
+                wait_for_radarr_idle(reason=f"Post-move Contig ({os.path.basename(fpath)})", same_drive=False, include_scans=False, max_wait_s=600)
+                wait_for_peer_drive_idle([drv], reason=f"Post-move Contig ({os.path.basename(fpath)})", max_wait_s=600)
+
+                contig_exe = resolve_contig_executable(cfg)
+                before_frags = get_file_fragment_count(fpath, contig_exe=contig_exe)
+                if before_frags is None or before_frags <= POST_MOVE_DEFRAG_FRAG_THRESHOLD:
+                    continue
+
+                fname = os.path.basename(fpath)
+                if not contig_exe:
+                    log_event(
+                        f"Post-move check: {fname} on {drv} has {before_frags} fragments, but Contig64.exe was not found.",
+                        "WARN",
+                    )
+                    continue
+
+                with _POST_MOVE_DEFRAG_LOCK:
+                    POST_MOVE_DEFRAG_STATE["active"] = True
+                    POST_MOVE_DEFRAG_STATE["current_file"] = fname
+                    POST_MOVE_DEFRAG_STATE["current_drive"] = drv
+
+                log_event(f"Post-move anti-fragmentation: {fname} landed in {before_frags} fragments on {drv} — running Contig64.exe...", "INFO")
+                with track_peer_disk_op("contig", [drv], detail=f"Defragmenting {fname} ({before_frags} fragments) on {drv}"):
+                    proc = subprocess.run(
+                        [contig_exe, "-nobanner", "-accepteula", fpath],
+                        capture_output=True,
+                        text=True,
+                        timeout=1800,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                after_frags = get_file_fragment_count(fpath, contig_exe=contig_exe)
+                if proc.returncode == 0 and (after_frags is None or after_frags <= POST_MOVE_DEFRAG_FRAG_THRESHOLD):
+                    res = f"Contig64.exe defragmented {fname} on {drv} ({before_frags} → {after_frags or 1} fragment(s))."
+                    log_event(res, "INFO")
+                    with _POST_MOVE_DEFRAG_LOCK:
+                        POST_MOVE_DEFRAG_STATE["last_result"] = res
+                else:
+                    res = (
+                        f"Contig64.exe could not fully defragment {fname} on {drv} "
+                        f"({before_frags} → {after_frags if after_frags is not None else '?'} fragments) — checking free-space consolidation..."
+                    )
+                    log_event(res, "WARN")
+                    with _POST_MOVE_DEFRAG_LOCK:
+                        POST_MOVE_DEFRAG_STATE["last_result"] = res
+                    start_free_space_consolidation(drv, cfg=cfg, trigger_source="auto")
+            except Exception as exc:
+                log_event(f"Post-move anti-fragmentation check skipped for {os.path.basename(str(fpath))}: {exc}", "WARN")
+
+
+def enqueue_post_move_defrag_check(file_paths):
+    """Queues newly moved video files (>= 500 MiB on spinning HDDs) for non-blocking fragment check."""
+    global _POST_MOVE_DEFRAG_WORKER_STARTED
+    if os.name != "nt" or not COPY_ENGINE_CONFIG.get("post_move_auto_contig", True):
+        return
+    candidates = []
+    for p in (file_paths or []):
+        if not p:
+            continue
+        ext = os.path.splitext(str(p))[1].lower()
+        if ext in VIDEO_EXTENSIONS:
+            candidates.append(os.path.abspath(str(p)))
+    if not candidates:
+        return
+    with _POST_MOVE_DEFRAG_LOCK:
+        for c in candidates:
+            if c not in _POST_MOVE_DEFRAG_QUEUE:
+                _POST_MOVE_DEFRAG_QUEUE.append(c)
+        POST_MOVE_DEFRAG_STATE["queued"] = len(_POST_MOVE_DEFRAG_QUEUE)
+        if not _POST_MOVE_DEFRAG_WORKER_STARTED:
+            _POST_MOVE_DEFRAG_WORKER_STARTED = True
+            threading.Thread(target=_post_move_defrag_worker, name="rc_post_move_defrag", daemon=True).start()
+    _POST_MOVE_DEFRAG_EVENT.set()
+
+
 def get_maintenance_status_payload(cfg, force_refresh_drives=False):
     """Builds the JSON status payload for the Library Maintenance UI."""
     engine_type, engine_exe = resolve_defrag_engine(cfg)
@@ -6943,9 +9220,10 @@ def get_maintenance_status_payload(cfg, force_refresh_drives=False):
         state_copy = dict(MAINTENANCE_STATE)
         if not state_copy["last_run_at"] and cfg.get("maintenance_last_run"):
             state_copy["last_run_at"] = cfg.get("maintenance_last_run")
+    with _POST_MOVE_DEFRAG_LOCK:
+        post_move_copy = dict(POST_MOVE_DEFRAG_STATE)
 
     return {
-        "is_admin": is_running_as_admin(),
         "enabled": bool(cfg.get("maintenance_enabled", False)),
         "schedule": cfg.get("maintenance_schedule", "weekly"),
         "day_of_week": cfg.get("maintenance_day_of_week", "Sunday"),
@@ -6959,7 +9237,10 @@ def get_maintenance_status_payload(cfg, force_refresh_drives=False):
         "is_admin": is_windows_admin(),
         "next_run": next_dt.strftime("%Y-%m-%d %H:%M") if next_dt else "Disabled",
         "drives": get_maintenance_drive_report(cfg, force_refresh=force_refresh_drives),
-        "state": state_copy
+        "state": state_copy,
+        "post_move_defrag": post_move_copy,
+        "defrag_x_last_runs": dict(cfg.get("defrag_x_last_runs") or {}),
+        "peer_status": query_peer_disk_status()
     }
 
 
@@ -6981,6 +9262,48 @@ def maintenance_scheduler_loop():
                     log_event(f"Scheduled Library Maintenance skipped: {msg}", "WARN")
         except Exception as exc:
             log_event(f"Library Maintenance scheduler error: {exc}", "WARN")
+
+
+def auto_scan_scheduler_loop():
+    """In-app background scheduler loop scanning all online drives every X minutes (default 5)."""
+    time.sleep(15)
+    while True:
+        try:
+            cfg = load_config()
+            if cfg.get("auto_scan_enabled", True) and (cfg.get("library_folders") or cfg.get("download_folders")):
+                interval_sec = clamp_auto_scan_minutes(cfg.get("auto_scan_interval_minutes", 5)) * 60
+                with LAST_SCAN_LOCK:
+                    last_ts = LAST_SCAN_COMPLETED_TS
+                due = (last_ts <= 0.0) or ((time.time() - last_ts) >= interval_sec)
+                if due and not SCAN_EXEC_LOCK.locked():
+                    with JOB_LOCK:
+                        job_busy = bool(JOB_STATE.get("active"))
+                    with MAINTENANCE_LOCK:
+                        maint_busy = bool(MAINTENANCE_STATE.get("running"))
+                    with ACTIVE_TRANSFER_LOCK:
+                        transfer_busy = bool(ACTIVE_TRANSFER_PATHS)
+                    radarr_busy = False
+                    if not (job_busy or maint_busy or transfer_busy) and cfg.get("wait_for_radarr_jobs", True):
+                        try:
+                            radarr_busy = bool(query_radarr_active_jobs(cfg=cfg).get("moving"))
+                        except Exception:
+                            radarr_busy = False
+                    peer_busy = False
+                    if not (job_busy or maint_busy or transfer_busy or radarr_busy) and cfg.get("wait_for_peer_disk_ops", True):
+                        try:
+                            p_scan = query_peer_scan_status()
+                            p_disk = query_peer_disk_status()
+                            peer_busy = bool(
+                                (p_scan and (p_scan.get("scan_active") or p_scan.get("waiting_for_peer")))
+                                or (p_disk and p_disk.get("peer_busy"))
+                            )
+                        except Exception:
+                            peer_busy = False
+                    if not (job_busy or maint_busy or transfer_busy or radarr_busy or peer_busy):
+                        scan_all_drives(cfg, trigger_source="auto")
+        except Exception as exc:
+            log_event(f"Auto Drive Scan scheduler error: {exc}", "WARN")
+        time.sleep(10)
 
 
 # --- LOCKED MOVIE RETRY SCHEDULE ENGINE (SQLITE PERSISTED) ---
@@ -7349,6 +9672,24 @@ def open_native_windows_dialog(mode="folder", title="Select Path"):
 
 
 # --- HTTP API SERVER ---
+def _is_client_disconnect_error(exc):
+    if isinstance(exc, (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)):
+        return True
+    if isinstance(exc, OSError) and getattr(exc, "winerror", None) in (10053, 10054):
+        return True
+    return False
+
+
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if exc is not None and _is_client_disconnect_error(exc):
+            return
+        super().handle_error(request, client_address)
+
+
 class CompanionHandler(BaseHTTPRequestHandler):
     def log_message(self, format_str, *args):
         pass
@@ -7356,15 +9697,22 @@ class CompanionHandler(BaseHTTPRequestHandler):
     def _send_no_cache_headers(self):
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
         self.send_header("Pragma", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
 
     def _send_json(self, data, status=200):
         body = json.dumps(data).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self._send_no_cache_headers()
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self._send_no_cache_headers()
+            self.end_headers()
+            self.wfile.write(body)
+        except Exception as exc:
+            if not _is_client_disconnect_error(exc):
+                raise
 
     def _read_json(self):
         length = int(self.headers.get("Content-Length", 0))
@@ -7373,25 +9721,34 @@ class CompanionHandler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(length).decode("utf-8"))
 
     def do_GET(self):
+        global _LAST_CLIENT_POLL_TS
         if self.path == "/" or self.path.startswith("/?"):
             if not str(self.headers.get("User-Agent") or "").startswith("Python-urllib"):
                 CLIENT_CONNECTED_EVENT.set()
-            if os.path.exists(HTML_FILE):
-                with open(HTML_FILE, "rb") as f:
-                    content = f.read()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(content)))
-                self._send_no_cache_headers()
-                self.end_headers()
-                self.wfile.write(content)
-            else:
-                self.send_response(404)
-                self.end_headers()
-                self.wfile.write(b"dashboard.html not found in script folder.")
+                _LAST_CLIENT_POLL_TS = time.time()
+            try:
+                if os.path.exists(HTML_FILE):
+                    with open(HTML_FILE, "rb") as f:
+                        content = f.read()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(content)))
+                    self._send_no_cache_headers()
+                    self.end_headers()
+                    self.wfile.write(content)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    self.wfile.write(b"dashboard.html not found in script folder.")
+            except Exception as exc:
+                if not _is_client_disconnect_error(exc):
+                    raise
             return
 
         if self.path == "/api/config":
+            if not str(self.headers.get("User-Agent") or "").startswith("Python-urllib"):
+                CLIENT_CONNECTED_EVENT.set()
+                _LAST_CLIENT_POLL_TS = time.time()
             cfg = load_config()
             safe_cfg = dict(cfg)
             safe_cfg["has_api_key"] = bool(cfg.get("radarr_api_key"))
@@ -7454,9 +9811,29 @@ class CompanionHandler(BaseHTTPRequestHandler):
             self._send_json(get_local_scan_status_payload())
             return
 
+        if self.path == "/api/peer/status":
+            self._send_json(query_peer_disk_status(force=True))
+            return
+
+        if self.path == "/api/radarr/activity":
+            self._send_json(query_radarr_active_jobs(cfg=load_config(), force=True))
+            return
+
+        if self.path == "/api/scan_results":
+            with LAST_SCAN_LOCK:
+                self._send_json({
+                    "ok": True,
+                    "has_report": LAST_SCAN_REPORT is not None,
+                    "scan_seq": LAST_SCAN_SEQ,
+                    "scanned_at": LAST_SCAN_AT,
+                    "report": LAST_SCAN_REPORT
+                })
+            return
+
         if self.path == "/api/job_status":
             if not str(self.headers.get("User-Agent") or "").startswith("Python-urllib"):
                 CLIENT_CONNECTED_EVENT.set()
+                _LAST_CLIENT_POLL_TS = time.time()
             with JOB_LOCK:
                 job_copy = dict(JOB_STATE)
                 history_copy = list(JOB_HISTORY[:50])
@@ -7488,6 +9865,15 @@ class CompanionHandler(BaseHTTPRequestHandler):
             job_copy["auto_clear_completed_jobs"] = bool(AUTO_CLEAR_COMPLETED_JOBS)
             job_copy["job_queue_sort"] = JOB_QUEUE_SORT
             job_copy["retry_schedule"] = list_retry_schedule(include_finished=False)
+            job_copy["peer_status"] = query_peer_disk_status()
+            job_copy["radarr_activity"] = query_radarr_active_jobs()
+            with _POST_MOVE_DEFRAG_LOCK:
+                job_copy["post_move_defrag"] = dict(POST_MOVE_DEFRAG_STATE)
+            with LAST_SCAN_LOCK:
+                job_copy["last_scan_seq"] = LAST_SCAN_SEQ
+                job_copy["last_scan_at"] = LAST_SCAN_AT
+            job_copy["auto_scan_enabled"] = bool(AUTO_SCAN_CONFIG.get("enabled", True))
+            job_copy["auto_scan_interval_minutes"] = int(AUTO_SCAN_CONFIG.get("interval_minutes", 5))
             job_copy["server_instance_id"] = SERVER_INSTANCE_ID
             self._send_json(job_copy)
             return
@@ -7520,6 +9906,8 @@ class CompanionHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "has_api_key": bool(saved.get("radarr_api_key")),
                     "log_retention_days": saved["log_retention_days"],
+                    "auto_scan_enabled": saved["auto_scan_enabled"],
+                    "auto_scan_interval_minutes": saved["auto_scan_interval_minutes"],
                     "folder_status": get_folder_statuses(saved)
                 })
             except Exception as exc:
@@ -7632,8 +10020,28 @@ class CompanionHandler(BaseHTTPRequestHandler):
         if self.path == "/api/routing/apply":
             cfg = load_config()
             payload = self._read_json()
-            ok, msg = apply_routing_moves(payload, cfg)
-            self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
+            ok, msg, detail = apply_routing_moves(payload, cfg)
+            resp = {"ok": ok, "message": msg, "detail": detail}
+            if detail.get("collision_detected"):
+                resp["collision_detected"] = True
+                resp["collision"] = detail.get("collision")
+                self._send_json(resp, status=200)
+                return
+            self._send_json(resp, status=200 if ok else 400)
+            return
+
+        if self.path == "/api/root_folders/move_preview":
+            cfg = load_config()
+            payload = self._read_json()
+            res = preview_root_folder_move(payload, cfg)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if self.path == "/api/root_folders/move":
+            cfg = load_config()
+            payload = self._read_json()
+            ok, msg, detail = execute_root_folder_move(payload, cfg)
+            self._send_json({"ok": ok, "message": msg, "detail": detail}, status=200 if ok else 400)
             return
 
         if self.path == "/api/sync_root_folders":
@@ -7662,10 +10070,26 @@ class CompanionHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": ok, "message": msg, "locked": is_lock_err}, status=200 if ok else 400)
             return
 
+        if self.path == "/api/radarr/reimport_missing":
+            cfg = load_config()
+            payload = self._read_json()
+            res = reimport_missing_radarr_movies(payload, cfg)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
         if self.path == "/api/intake/import":
             cfg = load_config()
             payload = self._read_json()
-            ok, msg = execute_intake_import(payload, cfg)
+            col_out = {}
+            ok, msg = execute_intake_import(payload, cfg, collision_out=col_out)
+            if col_out.get("collision"):
+                self._send_json({
+                    "ok": False,
+                    "collision_detected": True,
+                    "collision": col_out["collision"],
+                    "message": msg
+                }, status=200)
+                return
             is_lock_err = (not ok) and any(k in str(msg).lower() for k in ("locked", "seeding", "downloading"))
             self._send_json({"ok": ok, "message": msg, "locked": is_lock_err}, status=200 if ok else 400)
             return
@@ -7723,6 +10147,22 @@ class CompanionHandler(BaseHTTPRequestHandler):
                 "message": msg,
                 "maintenance": get_maintenance_status_payload(cfg)
             }, status=200 if ok else 400)
+            return
+
+        if self.path == "/api/maintenance/consolidate_free_space":
+            try:
+                payload = self._read_json()
+                drive = str(payload.get("drive") or "").strip().upper()
+                cfg = load_config()
+                ok, msg = start_free_space_consolidation(drive, cfg=cfg, trigger_source="manual")
+                self._send_json({
+                    "ok": ok,
+                    "message": msg,
+                    "maintenance": get_maintenance_status_payload(cfg, force_refresh_drives=False)
+                }, status=200 if ok else 400)
+            except Exception as exc:
+                log_event(f"Failed to start free-space consolidation: {exc}", "ERROR")
+                self._send_json({"ok": False, "message": f"Consolidation failed: {exc}"}, status=500)
             return
 
         if self.path == "/api/maintenance/drive_type":
@@ -7804,12 +10244,18 @@ class CompanionHandler(BaseHTTPRequestHandler):
             cfg = load_config()
             payload = self._read_json()
             ok, msg, detail = bulk_move_collection(payload, cfg)
-            self._send_json({
+            resp = {
                 "ok": ok,
                 "message": msg,
                 "detail": detail,
-                "overview": fetch_collections_overview(cfg)
-            }, status=200 if ok else 400)
+                "overview": fetch_collections_overview(cfg) if not detail.get("collision_detected") else None
+            }
+            if detail.get("collision_detected"):
+                resp["collision_detected"] = True
+                resp["collision"] = detail.get("collision")
+                self._send_json(resp, status=200)
+                return
+            self._send_json(resp, status=200 if ok else 400)
             return
 
         if self.path == "/api/collections/bulk_delete":
@@ -8676,7 +11122,7 @@ if __name__ == "__main__":
         sys.exit(1)
 
     try:
-        server = ThreadingHTTPServer((HTTP_HOST, HTTP_PORT), CompanionHandler)
+        server = QuietThreadingHTTPServer((HTTP_HOST, HTTP_PORT), CompanionHandler)
         ACTIVE_HTTP_SERVER = server
     except OSError as exc:
         log_event(f"Startup failed: Could not bind to {HTTP_HOST}:{HTTP_PORT} ({exc}).", "ERROR")
@@ -8710,6 +11156,19 @@ if __name__ == "__main__":
     retry_thread = threading.Thread(target=retry_scheduler_loop, daemon=True)
     retry_thread.start()
 
+    auto_scan_thread = threading.Thread(target=auto_scan_scheduler_loop, name="rc_auto_scan", daemon=True)
+    auto_scan_thread.start()
+
+    tray_controller = _WindowsTrayController(
+        app_name=APP_NAME,
+        tooltip=f"{APP_NAME} v{APP_VERSION} ({HTTP_HOST}:{HTTP_PORT})",
+        bg_rgb=(0xFF, 0xC2, 0x30),
+        letter="R",
+        on_open_dashboard=lambda: open_dashboard_browser(dashboard_url),
+        on_exit=lambda: ACTIVE_HTTP_SERVER.shutdown() if ACTIVE_HTTP_SERVER is not None else None,
+    )
+    tray_controller.start()
+
     if "--no-browser" not in sys.argv:
         fresh_url = f"{dashboard_url}/?_t={int(time.time())}"
         browser_thread = threading.Thread(
@@ -8725,4 +11184,5 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         log_event("Shutting down Radarr Companion.", "INFO")
     finally:
+        tray_controller.stop()
         server.server_close()

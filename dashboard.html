@@ -1,15 +1,18 @@
 <!--
   Author: Jaco Smit & Google Gemini
-  Date: 2026-11-23
+  Date: 2026-12-22
 -->
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="dark">
     <title>Radarr Companion — Multi-Drive Movie Organiser</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23ffc230'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='Segoe UI,Arial,sans-serif' font-size='19' font-weight='900' fill='%231a1a1a'%3ER%3C/text%3E%3C/svg%3E">
     <style>
         :root {
+            color-scheme: dark;
             /* Radarr v3 Dark Theme Palette */
             --bg: #202020;
             --sidebar-bg: #262626;
@@ -29,6 +32,24 @@
             --topbar-h: 58px;
         }
         * { box-sizing: border-box; }
+        html { scrollbar-gutter: stable; }
+        .skip-link {
+            position: absolute;
+            left: -9999px;
+            top: 8px;
+            z-index: 100;
+            background: var(--accent);
+            color: #1a1a1a;
+            padding: 8px 14px;
+            border-radius: 4px;
+            font-weight: 700;
+            text-decoration: none;
+        }
+        .skip-link:focus-visible { left: 12px; outline: 2px solid #fff; outline-offset: 2px; }
+        :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+        .badge, .sidebar-count, .score-pill, #jobOverallPctLabel, #fileTransferPctLabel, .drive-pie-sub {
+            font-variant-numeric: tabular-nums;
+        }
         body {
             margin: 0;
             padding: 0;
@@ -319,7 +340,7 @@
         button.btn-secondary { background: var(--surface-alt); border: 1px solid #454545; color: var(--text); }
         button.btn-secondary:hover { background: #3b3b3b; }
         button.btn-sm { padding: 5px 10px; font-size: 12px; }
-        .folder-list { list-style: none; margin: 0; padding: 0; max-height: 300px; overflow-y: auto; }
+        .folder-list { list-style: none; margin: 0; padding: 0; max-height: 300px; overflow-y: auto; scrollbar-gutter: stable; }
         .folder-item {
             display: flex;
             justify-content: space-between;
@@ -382,6 +403,8 @@
             border-radius: 4px;
             padding: 16px;
             margin-bottom: 14px;
+            content-visibility: auto;
+            contain-intrinsic-size: auto 160px;
         }
         .dup-header {
             display: flex;
@@ -480,6 +503,7 @@
             width: calc(100% - 40px);
             max-height: 90vh;
             overflow-y: auto;
+            scrollbar-gutter: stable;
             padding: 20px 22px;
             box-shadow: 0 20px 55px rgba(0, 0, 0, 0.78);
         }
@@ -552,6 +576,8 @@
             border-radius: 4px;
             padding: 14px;
             margin-bottom: 10px;
+            content-visibility: auto;
+            contain-intrinsic-size: auto 160px;
         }
         .coll-card-head {
             display: flex;
@@ -720,9 +746,18 @@
             section.drive-pies-dock { position: static; margin: 16px 24px 24px; max-width: none; }
             main.radarr-main { padding-bottom: 24px; }
         }
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after {
+                animation-duration: 0.01ms !important;
+                animation-iteration-count: 1 !important;
+                transition-duration: 0.01ms !important;
+                scroll-behavior: auto !important;
+            }
+        }
     </style>
 </head>
 <body>
+<a class="skip-link" href="#mainContent">Skip to main content</a>
 <div class="app-shell">
     <!-- Radarr-style Left Navigation Sidebar -->
     <aside class="radarr-sidebar" aria-label="Main navigation">
@@ -735,7 +770,7 @@
         </div>
         <nav class="sidebar-nav" aria-label="Primary sections">
             <div class="nav-section-label">Library</div>
-            <button type="button" class="sidebar-item active" id="navQueueBtn">
+            <button type="button" class="sidebar-item active" id="navQueueBtn" aria-current="page">
                 <span>Queue &amp; Duplicates</span>
             </button>
             <button type="button" class="sidebar-item" id="openCollectionsBtn">
@@ -796,14 +831,17 @@
             <span id="capBadge" class="badge badge-drive">Checking engine...</span>
             <span id="radarrKeyBadge" class="badge badge-warn">Radarr Key: Not Set</span>
             <span id="renameBadge" class="badge badge-online">Auto-Rename: ON</span>
+            <span id="autoScanBadge" class="badge badge-online">Auto-Scan: 5m</span>
             <span id="retentionBadge" class="badge badge-drive">Log Retention: 30d</span>
             <span id="maintBadge" class="badge badge-warn">HDD Defrag: OFF</span>
             <button type="button" id="jobStatusBadge" class="badge-btn badge-drive" title="Click to open the Job Queue and activity history">Activity: Idle</button>
+            <span id="peerDiskStatusBadge" class="badge badge-warn" style="display:none;" title="Live disk coordination status with Sonarr Companion">Sonarr Companion: Idle</span>
+            <span id="radarrBusyBadge" class="badge badge-warn" style="display:none;" title="Live Radarr file-moving / import job status">Radarr: Idle</span>
             <span id="offlineDrivesBadge" class="badge badge-offline" style="display:none;">Offline: None</span>
             <button type="button" id="missingFoldersBadge" class="badge-btn badge-warn" style="display:none;" title="Click to recreate or ignore deleted folders on online drives">Missing Folders: 0</button>
         </section>
 
-        <main class="radarr-main">
+        <main id="mainContent" class="radarr-main">
             <!-- Live Current Action / Status & Progress Panel -->
             <section id="jobProgressBanner" class="job-banner" aria-label="Current action and progress" aria-live="polite">
                 <div class="job-row">
@@ -821,6 +859,11 @@
             </section>
 
             <!-- Duplicate Review Queue & Approve All Toolbar -->
+            <section id="actionStatusBanner" style="display:none; align-items:center; justify-content:space-between; gap:12px; padding:10px 14px; margin:0 0 14px 0; border-radius:8px; border:1px solid var(--green); background:rgba(39, 194, 76, 0.12); font-size:13px;" role="status" aria-live="polite">
+                <span id="actionStatusBannerText"></span>
+                <button type="button" class="btn-secondary btn-sm" id="dismissActionStatusBtn">Dismiss</button>
+            </section>
+
             <section id="duplicatesSection" aria-label="Duplicate review queue">
                 <div class="page-heading">
                     <h1>Movies &mdash; Duplicate Review &amp; Intake Triage</h1>
@@ -855,6 +898,24 @@
                     </div>
                 </div>
                 <div id="intakeContainer"></div>
+            </section>
+
+            <!-- Movies Present on Disk but Reported Missing in Radarr -->
+            <section id="radarrMissingOnDiskSection" style="display:none; margin-top:22px;" aria-label="Movies on disk reported missing in Radarr">
+                <div class="results-bar">
+                    <div>
+                        <h2 style="margin:0; font-size:17px; color:var(--accent);">
+                            On Disk &mdash; Missing in Radarr <span id="radarrMissingOnDiskBadge" class="badge badge-warn">0</span>
+                        </h2>
+                        <div style="font-size:12px; color:var(--muted);">
+                            Movie files found in your Library folders that Radarr currently reports as Missing (<code>hasFile=false</code>) &bull; Updates stale Radarr paths &amp; triggers <code>RescanMovie</code> to import them.
+                        </div>
+                    </div>
+                    <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+                        <button type="button" id="reimportAllMissingBtn" class="btn-green">Import / Rescan All in Radarr</button>
+                    </div>
+                </div>
+                <div id="radarrMissingOnDiskContainer"></div>
             </section>
 
             <!-- Empty / No-Video Movie Folders Prune Queue -->
@@ -904,7 +965,7 @@
 </div>
 
 <!-- 1. SETTINGS DIALOG -->
-<dialog id="settingsModal" class="app-dialog" aria-labelledby="settingsModalTitle">
+<dialog id="settingsModal" class="app-dialog" closedby="any" aria-labelledby="settingsModalTitle">
     <div class="modal-header">
         <h3 id="settingsModalTitle">Settings — Radarr Integration, Renaming &amp; Logging</h3>
         <button type="button" class="btn-secondary btn-sm" data-close-dialog="settingsModal">Close</button>
@@ -950,6 +1011,16 @@
                 <label class="field-label" for="logRetentionDays">Log File Retention Period (Days — default 30)</label>
                 <div class="input-row">
                     <input type="number" id="logRetentionDays" min="1" max="3650" value="30" required>
+                </div>
+
+                <label class="check-label" for="autoScanEnabledToggle" style="color:var(--muted); font-size:12px; margin-bottom:6px;">
+                    <input type="checkbox" id="autoScanEnabledToggle" checked>
+                    <span><strong>Automatic Disk Scan:</strong> Periodically scan all online drives in the background</span>
+                </label>
+
+                <label class="field-label" for="autoScanIntervalMinutes">Auto-Scan Interval (Minutes — default 5)</label>
+                <div class="input-row">
+                    <input type="number" id="autoScanIntervalMinutes" min="1" max="1440" value="5" required>
                 </div>
 
                 <label class="field-label">Active Radarr Naming Format (<code>/api/v3/config/naming</code>)</label>
@@ -1017,9 +1088,21 @@
                     </div>
                 </div>
             </div>
-            <label class="check-label" for="verifyCopiedFilesToggle" style="margin-bottom:0;">
+            <label class="check-label" for="verifyCopiedFilesToggle" style="margin-bottom:6px;">
                 <input type="checkbox" id="verifyCopiedFilesToggle">
                 <span>Verify cross-drive copies with SHA-256 checksum before removing source file (slower, extra safety)</span>
+            </label>
+            <label class="check-label" for="postMoveAutoContigToggle" style="margin-bottom:6px;">
+                <input type="checkbox" id="postMoveAutoContigToggle">
+                <span>Auto-check moved movies (&ge; 500 MiB) on spinning HDDs &amp; run non-blocking Contig64.exe if &gt;2 fragments (skips SSDs; auto-runs defrag /X with 7-day/10% guardrails if needed)</span>
+            </label>
+            <label class="check-label" for="waitForPeerDiskOpsToggle" style="margin-bottom:6px;">
+                <input type="checkbox" id="waitForPeerDiskOpsToggle">
+                <span>Cooperate with Sonarr Companion: yield heavy disk operations on overlapping drives &amp; display live peer disk status</span>
+            </label>
+            <label class="check-label" for="waitForRadarrJobsToggle" style="margin-bottom:0;">
+                <input type="checkbox" id="waitForRadarrJobsToggle">
+                <span>Be aware of Radarr running/moving jobs: pause file moves &amp; HDD defrag while Radarr is moving, renaming, or importing movies</span>
             </label>
         </div>
         <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-top:16px; padding-top:14px; border-top:1px solid var(--border);">
@@ -1033,7 +1116,7 @@
 </dialog>
 
 <!-- 2. LIBRARY & DRIVES DIALOG -->
-<dialog id="libraryModal" class="app-dialog modal-full" aria-labelledby="libraryModalTitle">
+<dialog id="libraryModal" class="app-dialog modal-full" closedby="any" aria-labelledby="libraryModalTitle">
     <div class="modal-header">
         <h3 id="libraryModalTitle">Library &amp; Download / Intake Drives</h3>
         <div style="display:flex; gap:8px; align-items:center;">
@@ -1075,7 +1158,7 @@
 </dialog>
 
 <!-- 3. LIBRARY MAINTENANCE DIALOG (SPINNING HDD MOVIE DEFRAG) -->
-<dialog id="maintenanceModal" class="app-dialog" aria-labelledby="maintenanceModalTitle">
+<dialog id="maintenanceModal" class="app-dialog" closedby="any" aria-labelledby="maintenanceModalTitle">
     <div class="modal-header">
         <h3 id="maintenanceModalTitle">Library Maintenance — Spinning HDD Defragmentation</h3>
         <div style="display:flex; gap:8px; align-items:center;">
@@ -1171,7 +1254,7 @@
 </dialog>
 
 <!-- 4. COLLECTIONS MANAGER DIALOG -->
-<dialog id="collectionsModal" class="app-dialog modal-lg" aria-labelledby="collectionsModalTitle">
+<dialog id="collectionsModal" class="app-dialog modal-lg" closedby="any" aria-labelledby="collectionsModalTitle">
     <div class="modal-header">
         <h3 id="collectionsModalTitle">Collections Manager — Bulk Move, Bulk Delete &amp; Custom Collections</h3>
         <div style="display:flex; gap:8px; align-items:center;">
@@ -1259,7 +1342,7 @@
 </dialog>
 
 <!-- 5. BULK DELETE COLLECTION CONFIRMATION DIALOG -->
-<dialog id="bulkDeleteModal" class="app-dialog modal-sm" aria-labelledby="bulkDeleteTitle">
+<dialog id="bulkDeleteModal" class="app-dialog modal-sm" closedby="closerequest" aria-labelledby="bulkDeleteTitle">
     <div class="modal-header">
         <h3 id="bulkDeleteTitle" style="color:var(--red);">Confirm Bulk Delete Collection</h3>
         <button type="button" class="btn-secondary btn-sm" data-close-dialog="bulkDeleteModal">Cancel</button>
@@ -1282,7 +1365,7 @@
 </dialog>
 
 <!-- 6. CREATE MISSING ROOT FOLDER CONFIRMATION DIALOG -->
-<dialog id="createRootModal" class="app-dialog modal-sm" aria-labelledby="createRootTitle">
+<dialog id="createRootModal" class="app-dialog modal-sm" closedby="any" aria-labelledby="createRootTitle">
     <div class="modal-header">
         <h3 id="createRootTitle" style="color:var(--amber);">Create Missing Target Folder?</h3>
         <button type="button" class="btn-secondary btn-sm" data-close-dialog="createRootModal">Cancel</button>
@@ -1295,7 +1378,7 @@
 </dialog>
 
 <!-- 6b. CREATE COLLECTION ROOT FOLDER DIALOG (NATIVE & CUSTOM) -->
-<dialog id="createCustomRootModal" class="app-dialog modal-sm" aria-labelledby="createCustomRootTitle">
+<dialog id="createCustomRootModal" class="app-dialog modal-sm" closedby="any" aria-labelledby="createCustomRootTitle">
     <div class="modal-header">
         <h3 id="createCustomRootTitle" style="color:var(--accent);">Create Collection Folder</h3>
         <button type="button" class="btn-secondary btn-sm" data-close-dialog="createCustomRootModal">Cancel</button>
@@ -1339,7 +1422,7 @@
 </dialog>
 
 <!-- 6c. IN-APP FOLDER & FILE BROWSER DIALOG -->
-<dialog id="pathBrowserModal" class="app-dialog" aria-labelledby="pathBrowserTitle">
+<dialog id="pathBrowserModal" class="app-dialog" closedby="any" aria-labelledby="pathBrowserTitle">
     <div class="modal-header">
         <h3 id="pathBrowserTitle" style="color:var(--accent);">Browse Folder</h3>
         <button type="button" class="btn-secondary btn-sm" id="pathBrowserCancelTopBtn">Cancel</button>
@@ -1367,7 +1450,7 @@
 </dialog>
 
 <!-- 6d. ROUTING FLOWS / RULES DIALOG -->
-<dialog id="routingModal" class="app-dialog modal-xl" aria-labelledby="routingModalTitle">
+<dialog id="routingModal" class="app-dialog modal-xl" closedby="any" aria-labelledby="routingModalTitle">
     <div class="modal-header">
         <h3 id="routingModalTitle" style="color:var(--accent);">Routing Flows &amp; Rules — Priority-Ordered Movie Organiser</h3>
         <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
@@ -1463,7 +1546,7 @@
 </dialog>
 
 <!-- 6e. OPT-IN GITHUB UPDATE CHECK DIALOG -->
-<dialog id="updateCheckModal" class="app-dialog modal-sm" aria-labelledby="updateCheckTitle">
+<dialog id="updateCheckModal" class="app-dialog modal-sm" closedby="any" aria-labelledby="updateCheckTitle">
     <div class="modal-header">
         <h3 id="updateCheckTitle" style="color:var(--accent);">Check for Updates on GitHub</h3>
         <button type="button" class="btn-secondary btn-sm" data-close-dialog="updateCheckModal">Close</button>
@@ -1482,7 +1565,7 @@
 </dialog>
 
 <!-- 7. QUARANTINED FILES VIEW & PURGE DIALOG -->
-<dialog id="quarantineModal" class="app-dialog" aria-labelledby="quarantineModalTitle">
+<dialog id="quarantineModal" class="app-dialog" closedby="any" aria-labelledby="quarantineModalTitle">
     <div class="modal-header">
         <h3 id="quarantineModalTitle">Quarantined Files — Review &amp; Purge</h3>
         <div style="display:flex; gap:8px; align-items:center;">
@@ -1500,7 +1583,7 @@
 </dialog>
 
 <!-- 8. MISSING / DELETED FOLDERS ON ONLINE DRIVES PROMPT DIALOG -->
-<dialog id="missingFoldersModal" class="app-dialog" aria-labelledby="missingFoldersTitle">
+<dialog id="missingFoldersModal" class="app-dialog" closedby="any" aria-labelledby="missingFoldersTitle">
     <div class="modal-header">
         <h3 id="missingFoldersTitle" style="color:var(--accent);">Deleted / Missing Folders Detected on Online Drive(s)</h3>
         <button type="button" class="btn-secondary btn-sm" data-close-dialog="missingFoldersModal">Close</button>
@@ -1514,7 +1597,7 @@
 </dialog>
 
 <!-- 9. JOB QUEUE & ACTIVITY HISTORY DIALOG -->
-<dialog id="jobQueueModal" class="app-dialog modal-lg" aria-labelledby="jobQueueTitle">
+<dialog id="jobQueueModal" class="app-dialog modal-lg" closedby="any" aria-labelledby="jobQueueTitle">
     <div class="modal-header" style="flex-wrap:wrap; gap:10px;">
         <h3 id="jobQueueTitle">Job Queue &amp; Recent Activities</h3>
         <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
@@ -1548,7 +1631,7 @@
 </dialog>
 
 <!-- 10. ABOUT / PRIVACY DIALOG -->
-<dialog id="aboutModal" class="app-dialog modal-sm" aria-labelledby="aboutModalTitle">
+<dialog id="aboutModal" class="app-dialog modal-sm" closedby="any" aria-labelledby="aboutModalTitle">
     <div class="modal-header">
         <h3 id="aboutModalTitle">About &amp; Privacy</h3>
         <button type="button" class="btn-secondary btn-sm" data-close-dialog="aboutModal">Close</button>
@@ -1568,6 +1651,57 @@
     </p>
 </dialog>
 
+<!-- DESTINATION COLLISION COMPARISON MODAL (DUPLICATE-STYLE) -->
+<dialog id="collisionResolveModal" class="app-dialog modal-lg" closedby="closerequest" aria-labelledby="collisionModalTitle">
+    <div class="modal-header">
+        <h3 id="collisionModalTitle">Destination Already Contains This Movie</h3>
+        <button type="button" class="btn-secondary btn-sm" id="collisionCloseBtn">Cancel</button>
+    </div>
+    <p id="collisionSubtitle" style="font-size:13px; color:var(--muted); margin:0 0 12px 0;">
+        Compare both copies below. The loser will be safely deleted (Quarantine / Recycle Bin per your settings).
+    </p>
+    <div id="collisionCardsGrid" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:12px; margin-bottom:14px;"></div>
+    <div style="display:flex; flex-wrap:wrap; justify-content:flex-end; gap:10px; padding-top:12px; border-top:1px solid var(--border);">
+        <button type="button" class="btn-secondary" id="collisionSkipBtn">Skip Movie</button>
+        <button type="button" class="btn-amber" id="collisionKeepOtherBtn">Keep Other &amp; Delete Recommended</button>
+        <button type="button" class="btn-green" id="collisionKeepRecommendedBtn">Keep Recommended Winner &amp; Delete Loser</button>
+    </div>
+</dialog>
+
+<!-- MOVE ROOT FOLDER TO ANOTHER DRIVE MODAL -->
+<dialog id="moveRootModal" class="app-dialog modal-lg" closedby="any" aria-labelledby="moveRootModalTitle">
+    <div class="modal-header">
+        <h3 id="moveRootModalTitle">Move Root Folder to Another Drive</h3>
+        <button type="button" class="btn-secondary btn-sm" data-close-dialog="moveRootModal">Close</button>
+    </div>
+    <p style="font-size:13px; color:var(--muted); margin:0 0 12px 0;">
+        Safely relocates all movies in this root folder to a new drive/path using the Fast Copy Engine, then updates Radarr movie paths, native collections, local library folders, and routing rules automatically.
+    </p>
+    <div style="display:flex; flex-direction:column; gap:10px; margin-bottom:12px;">
+        <div>
+            <label class="field-label" for="moveRootSourceInput">Source Root Folder</label>
+            <input type="text" id="moveRootSourceInput" readonly style="width:100%; opacity:0.85; font-family:Consolas, monospace;">
+        </div>
+        <div>
+            <label class="field-label" for="moveRootTargetInput">Destination Root Folder (include subfolder name, e.g. E:\Media\Movies\Action)</label>
+            <div class="input-row" style="margin-bottom:0;">
+                <input type="text" id="moveRootTargetInput" placeholder="e.g. E:\Media\Movies\Action" style="font-family:Consolas, monospace;">
+                <button type="button" class="btn-secondary" id="browseMoveRootTargetBtn">Browse...</button>
+            </div>
+        </div>
+        <label class="check-label" for="moveRootRemoveOldToggle" style="margin:4px 0 0 0;">
+            <input type="checkbox" id="moveRootRemoveOldToggle" checked>
+            <span>Remove empty old root folder from disk &amp; Radarr after 100% of files move safely</span>
+        </label>
+    </div>
+    <div id="moveRootPreviewBox" style="display:none; border:1px solid var(--border); border-radius:8px; padding:12px; margin-bottom:12px; font-size:13px; background:var(--bg);"></div>
+    <output id="moveRootStatus" class="status-output" style="display:block; margin-bottom:10px;" aria-live="polite"></output>
+    <div style="display:flex; flex-wrap:wrap; justify-content:flex-end; gap:10px; padding-top:12px; border-top:1px solid var(--border);">
+        <button type="button" class="btn-secondary" id="previewMoveRootBtn">Preview Move (Dry-Run)</button>
+        <button type="button" class="btn-green" id="executeMoveRootBtn" disabled>Start Root Folder Move</button>
+    </div>
+</dialog>
+
 <script>
     "use strict";
 
@@ -1578,8 +1712,12 @@
         radarr_url: "http://127.0.0.1:7878",
         quarantine_mode: "recycle_bin",
         auto_rename_promoted: true,
-        log_retention_days: 30
+        log_retention_days: 30,
+        auto_scan_enabled: true,
+        auto_scan_interval_minutes: 5
     };
+    let appliedScanSeq = 0;
+    let syncingScanResults = false;
     let lastScanGroups = [];
     let groupStates = []; // "pending" | "skipped" | "done" | "failed"
     let bulkRunning = false;
@@ -1588,6 +1726,8 @@
     let bulkIntakeRunning = false;
     let lastEmptyFolders = [];
     let emptyFolderStates = []; // "pending" | "skipped" | "done" | "failed"
+    let lastRadarrMissingOnDisk = [];
+    let radarrMissingStates = []; // "pending" | "skipped" | "done" | "failed"
     let maintPollTimer = null;
     let collectionsOverview = null;
     let selectedCustomTmdbs = new Set();
@@ -2037,6 +2177,39 @@
         ul.innerHTML = jobQueueSortOrder === "oldest" ? (historyHtml + queuedHtml) : (queuedHtml + historyHtml);
     }
 
+    function renderPeerDiskStatusBadge(peer) {
+        const badge = document.getElementById("peerDiskStatusBadge");
+        if (!badge) return;
+        if (peer && peer.peer_busy) {
+            const name = peer.peer_name || "Sonarr Companion";
+            const op = peer.operation || (peer.scan_active ? "scan" : "disk op");
+            const drvStr = Array.isArray(peer.drives) && peer.drives.length > 0 ? ` [${peer.drives.join(", ")}]` : "";
+            const pctStr = peer.progress > 0 ? ` ${peer.progress}%` : "";
+            badge.style.display = "inline-flex";
+            badge.className = "badge badge-warn";
+            badge.textContent = `${name} Busy: ${op}${drvStr}${pctStr}`;
+            badge.title = peer.detail || `${name} is performing a disk operation`;
+        } else {
+            badge.style.display = "none";
+        }
+    }
+
+    function renderRadarrActivityBadge(act) {
+        const badge = document.getElementById("radarrBusyBadge");
+        if (!badge) return;
+        if (act && (act.moving || act.busy)) {
+            const label = act.moving ? "Radarr Moving" : "Radarr Busy";
+            const summary = act.summary || (act.importing_count > 0 ? `Importing ${act.importing_count}` : "Active job");
+            badge.style.display = "inline-flex";
+            badge.className = act.moving ? "badge badge-warn" : "badge badge-drive";
+            badge.textContent = `${label}: ${summary}`;
+            const details = (act.commands || []).map(c => `${c.name} (${c.status})${c.message ? ": " + c.message : ""}`).join("\n");
+            badge.title = details || summary;
+        } else {
+            badge.style.display = "none";
+        }
+    }
+
     async function fetchJobStatusNow() {
         try {
             const res = await fetch("/api/job_status", { cache: "no-store" });
@@ -2049,7 +2222,48 @@
                 activeServerInstanceId = st.server_instance_id;
             }
             renderJobProgressUI(st);
+            renderPeerDiskStatusBadge(st.peer_status);
+            renderRadarrActivityBadge(st.radarr_activity);
+            if (typeof st.auto_scan_enabled === "boolean") {
+                appConfig.auto_scan_enabled = st.auto_scan_enabled;
+                if (st.auto_scan_interval_minutes) {
+                    appConfig.auto_scan_interval_minutes = parseInt(st.auto_scan_interval_minutes, 10) || 5;
+                }
+                const asEl = document.getElementById("autoScanBadge");
+                if (asEl) {
+                    asEl.className = appConfig.auto_scan_enabled ? "badge badge-online" : "badge badge-warn";
+                    asEl.innerText = appConfig.auto_scan_enabled ? `Auto-Scan: ${appConfig.auto_scan_interval_minutes || 5}m` : "Auto-Scan: OFF";
+                }
+            }
+            if (Number(st.last_scan_seq || 0) > appliedScanSeq && !st.active && !bulkRunning && !actionQueueRunning) {
+                syncLatestScanResults();
+            }
         } catch (_) {}
+    }
+
+    let driveStorageRefreshTimer = null;
+    let driveStorageRefreshInFlight = false;
+
+    async function refreshDriveStorageNow() {
+        if (driveStorageRefreshInFlight || document.hidden) return;
+        driveStorageRefreshInFlight = true;
+        try {
+            const res = await fetch("/api/config", { cache: "no-store" });
+            if (!res.ok) return;
+            const data = await res.json();
+            if (data && data.folder_status) {
+                renderOfflineStatusAndDrivePies(data.folder_status, false);
+                renderFolderLists(data.folder_status);
+            }
+        } catch (_) {
+        } finally {
+            driveStorageRefreshInFlight = false;
+        }
+    }
+
+    function startDriveStorageAutoRefresh() {
+        if (driveStorageRefreshTimer) return;
+        driveStorageRefreshTimer = setInterval(refreshDriveStorageNow, 60000);
     }
 
     function startSessionHeartbeat() {
@@ -2182,6 +2396,8 @@
     function wireDialogBackdropClose() {
         document.querySelectorAll("dialog.app-dialog").forEach((dlg) => {
             dlg.addEventListener("click", (e) => {
+                const cb = dlg.getAttribute("closedby");
+                if (cb === "closerequest" || cb === "none") return;
                 if (e.target === dlg) dlg.close();
             });
         });
@@ -2206,6 +2422,14 @@
         rEl.className = appConfig.auto_rename_promoted ? "badge badge-online" : "badge badge-warn";
         rEl.innerText = appConfig.auto_rename_promoted ? "Auto-Rename: ON" : "Auto-Rename: OFF";
 
+        const asEl = document.getElementById("autoScanBadge");
+        if (asEl) {
+            asEl.className = appConfig.auto_scan_enabled !== false ? "badge badge-online" : "badge badge-warn";
+            asEl.innerText = appConfig.auto_scan_enabled !== false
+                ? `Auto-Scan: ${appConfig.auto_scan_interval_minutes || 5}m`
+                : "Auto-Scan: OFF";
+        }
+
         document.getElementById("retentionBadge").innerText = `Log Retention: ${appConfig.log_retention_days}d`;
     }
 
@@ -2227,6 +2451,8 @@
         appConfig.use_radarr_quality_profiles = data.use_radarr_quality_profiles !== false;
         appConfig.skip_zero_kb_movies = data.skip_zero_kb_movies !== false;
         appConfig.log_retention_days = data.log_retention_days || 30;
+        appConfig.auto_scan_enabled = data.auto_scan_enabled !== false;
+        appConfig.auto_scan_interval_minutes = Math.max(1, Math.min(1440, parseInt(data.auto_scan_interval_minutes, 10) || 5));
         appConfig.torrent_client_type = data.torrent_client_type || "none";
         appConfig.torrent_client_url = data.torrent_client_url || "";
         appConfig.torrent_client_username = data.torrent_client_username || "";
@@ -2240,6 +2466,8 @@
         document.getElementById("useRadarrQualityProfilesToggle").checked = appConfig.use_radarr_quality_profiles;
         document.getElementById("skipZeroKbToggle").checked = appConfig.skip_zero_kb_movies;
         document.getElementById("logRetentionDays").value = appConfig.log_retention_days;
+        document.getElementById("autoScanEnabledToggle").checked = appConfig.auto_scan_enabled;
+        document.getElementById("autoScanIntervalMinutes").value = appConfig.auto_scan_interval_minutes;
         document.getElementById("torrentClientType").value = appConfig.torrent_client_type;
         document.getElementById("torrentClientUrl").value = appConfig.torrent_client_url;
         document.getElementById("torrentClientUsername").value = appConfig.torrent_client_username;
@@ -2249,6 +2477,9 @@
         document.getElementById("copyEngineSelect").value = appConfig.copy_engine;
         document.getElementById("copySpeedLimitMbs").value = appConfig.copy_speed_limit_mbs;
         document.getElementById("verifyCopiedFilesToggle").checked = appConfig.verify_copied_files;
+        document.getElementById("postMoveAutoContigToggle").checked = appConfig.post_move_auto_contig !== false;
+        document.getElementById("waitForPeerDiskOpsToggle").checked = appConfig.wait_for_peer_disk_ops !== false;
+        document.getElementById("waitForRadarrJobsToggle").checked = appConfig.wait_for_radarr_jobs !== false;
         document.getElementById("torrentClientPassword").placeholder = data.has_torrent_password
             ? "Encrypted & Saved (leave blank to keep)"
             : "Optional password (leave blank to keep saved)";
@@ -2698,6 +2929,9 @@
                         ? `<button type="button" class="badge-btn badge-warn" data-mark-import-path="${escapeHtml(item.path)}" title="Click to cancel moving this folder to Download / Intake Folders">Moving in ${pendingMove.remaining}s... (Cancel)</button>`
                         : `<button type="button" class="badge-btn badge-drive" data-mark-import-path="${escapeHtml(item.path)}" title="Mark as Import Folder — automatically moves to Download / Intake Folders after 5 seconds">Import Folder &rarr;</button>`)
                     : "";
+                const moveDriveBtn = (key === "library_folders" && item.online)
+                    ? `<button type="button" class="badge-btn badge-drive" data-move-root-folder="${escapeHtml(item.path)}" title="Move this entire root folder to another drive &amp; update Radarr + Routing Rules">Move to Drive...</button>`
+                    : "";
                 return `
                     <li class="folder-item" style="${item.ignored ? 'opacity:0.65;' : ''}">
                         <div style="min-width:0; flex:1;">
@@ -2708,6 +2942,7 @@
                         </div>
                         <div style="display:flex; gap:6px; align-items:center; flex-shrink:0; flex-wrap:wrap;">
                             ${ignoreToggleBtn}
+                            ${moveDriveBtn}
                             ${importMoveBtn}
                             ${extraBtns}
                             <button type="button" class="btn-danger" data-remove-list="${key}" data-remove-index="${idx}">Remove</button>
@@ -2763,12 +2998,17 @@
         appConfig.use_radarr_quality_profiles = document.getElementById("useRadarrQualityProfilesToggle").checked;
         appConfig.skip_zero_kb_movies = document.getElementById("skipZeroKbToggle").checked;
         appConfig.log_retention_days = parseInt(document.getElementById("logRetentionDays").value, 10) || 30;
+        appConfig.auto_scan_enabled = document.getElementById("autoScanEnabledToggle").checked;
+        appConfig.auto_scan_interval_minutes = Math.max(1, Math.min(1440, parseInt(document.getElementById("autoScanIntervalMinutes").value, 10) || 5));
         appConfig.torrent_client_type = document.getElementById("torrentClientType").value || "none";
         appConfig.torrent_client_url = document.getElementById("torrentClientUrl").value.trim();
         appConfig.torrent_client_username = document.getElementById("torrentClientUsername").value.trim();
         appConfig.copy_engine = document.getElementById("copyEngineSelect").value || "rf_copy";
         appConfig.copy_speed_limit_mbs = Math.max(0, parseInt(document.getElementById("copySpeedLimitMbs").value, 10) || 0);
         appConfig.verify_copied_files = document.getElementById("verifyCopiedFilesToggle").checked;
+        appConfig.post_move_auto_contig = document.getElementById("postMoveAutoContigToggle").checked;
+        appConfig.wait_for_peer_disk_ops = document.getElementById("waitForPeerDiskOpsToggle").checked;
+        appConfig.wait_for_radarr_jobs = document.getElementById("waitForRadarrJobsToggle").checked;
         const apiKeyVal = document.getElementById("radarrApiKey").value.trim();
         const torrentPassVal = document.getElementById("torrentClientPassword").value.trim();
 
@@ -2798,6 +3038,15 @@
                 appConfig.log_retention_days = data.log_retention_days;
                 document.getElementById("logRetentionDays").value = data.log_retention_days;
             }
+            if (typeof data.auto_scan_enabled === "boolean") {
+                appConfig.auto_scan_enabled = data.auto_scan_enabled;
+                document.getElementById("autoScanEnabledToggle").checked = data.auto_scan_enabled;
+            }
+            if (data.auto_scan_interval_minutes) {
+                appConfig.auto_scan_interval_minutes = data.auto_scan_interval_minutes;
+                document.getElementById("autoScanIntervalMinutes").value = data.auto_scan_interval_minutes;
+            }
+            updateStatusStrip();
             renderFolderLists(data.folder_status);
             renderOfflineStatusAndDrivePies(data.folder_status);
             populateStagingRootSelect();
@@ -3143,16 +3392,138 @@
         }
     }
 
+    let activeCollisionResolver = null;
+    let activeCollisionRecommended = "keep_source";
+
+    function renderCollisionSideCard(side, isRecommended) {
+        const pe = side.profile_eval;
+        let profileHtml = "";
+        if (pe) {
+            const allowCls = pe.allowed ? "badge-online" : "badge-offline";
+            const allowTxt = pe.allowed ? "Allowed" : "Disallowed";
+            const cfSign = pe.total_cf_score > 0 ? "+" : "";
+            const cfList = Array.isArray(pe.matched_cfs) && pe.matched_cfs.length > 0
+                ? " [" + pe.matched_cfs.map(c => `${escapeHtml(c.name)} ${c.score > 0 ? "+" : ""}${c.score}`).join(", ") + "]"
+                : "";
+            profileHtml = `
+                <div style="margin-top:6px; font-size:12px;">
+                    <span class="badge badge-drive">${escapeHtml(pe.profile_name || "Profile")}</span>
+                    <span class="badge ${allowCls}">${allowTxt}</span>
+                    <span class="badge badge-drive">CF Score: ${cfSign}${pe.total_cf_score || 0}${cfList}</span>
+                </div>
+            `;
+        }
+        const verdictBadge = isRecommended
+            ? `<span class="badge badge-online">RECOMMENDED WINNER (KEEP)</span>`
+            : `<span class="badge badge-offline">LOSER (WILL DELETE)</span>`;
+        const borderCol = isRecommended ? "var(--green)" : "var(--red)";
+        const sizeGb = side.size_gb != null ? `${side.size_gb} GB` : `${((side.size_bytes || 0) / (1024 ** 3)).toFixed(2)} GB`;
+        return `
+            <div style="border:2px solid ${borderCol}; border-radius:8px; padding:12px; background:var(--panel-2, rgba(255,255,255,0.02));">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:6px;">
+                    <strong>${escapeHtml(side.label || side.side)}</strong>
+                    ${verdictBadge}
+                </div>
+                <div style="font-size:13px; font-weight:600; word-break:break-all; margin-bottom:4px;">${escapeHtml(side.filename || "")}</div>
+                <div style="font-size:11px; color:var(--muted); word-break:break-all; margin-bottom:8px;">${escapeHtml(side.path || "")}</div>
+                <div style="display:flex; flex-wrap:wrap; gap:6px; font-size:12px;">
+                    <span class="badge badge-drive">Score: ${side.score ?? 0}</span>
+                    <span class="badge badge-drive">${escapeHtml(side.resolution || "?")}</span>
+                    <span class="badge badge-drive">${escapeHtml(side.video_codec || "?")}</span>
+                    <span class="badge badge-drive">${escapeHtml(side.audio_codec || "?")}</span>
+                    <span class="badge badge-drive">${sizeGb}</span>
+                </div>
+                ${profileHtml}
+            </div>
+        `;
+    }
+
+    function promptDestinationCollision(collision) {
+        return new Promise((resolve) => {
+            activeCollisionResolver = resolve;
+            activeCollisionRecommended = collision.recommended || "keep_source";
+            const otherAction = activeCollisionRecommended === "keep_source" ? "keep_destination" : "keep_source";
+            const recLabel = activeCollisionRecommended === "keep_source" ? "Incoming File" : "Existing Destination File";
+            const othLabel = otherAction === "keep_source" ? "Incoming File" : "Existing Destination File";
+
+            document.getElementById("collisionModalTitle").innerText = `Duplicate at Destination: ${collision.title || "Movie"}`;
+            document.getElementById("collisionSubtitle").innerText =
+                `Scoring (${collision.scoring_mode === "radarr_profile" ? "Radarr Quality Profile + Custom Formats" : "Built-in Quality Scorer"}) recommends keeping the ${recLabel} and deleting the loser.`;
+            document.getElementById("collisionCardsGrid").innerHTML =
+                renderCollisionSideCard(collision.source, activeCollisionRecommended === "keep_source") +
+                renderCollisionSideCard(collision.destination, activeCollisionRecommended === "keep_destination");
+
+            const recBtn = document.getElementById("collisionKeepRecommendedBtn");
+            const othBtn = document.getElementById("collisionKeepOtherBtn");
+            recBtn.innerText = `Keep ${recLabel} & Delete Loser`;
+            othBtn.innerText = `Keep ${othLabel} & Delete Loser`;
+            openDialog("collisionResolveModal");
+        });
+    }
+
+    function finishCollisionPrompt(choice) {
+        closeDialog("collisionResolveModal");
+        const fn = activeCollisionResolver;
+        activeCollisionResolver = null;
+        if (fn) fn(choice);
+    }
+
+    function showActionStatusMessage(text, tone = "success") {
+        const banner = document.getElementById("actionStatusBanner");
+        const txt = document.getElementById("actionStatusBannerText");
+        if (!banner || !txt) return;
+        const ts = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+        const colorMap = {
+            success: { border: "var(--green)", bg: "rgba(39, 194, 76, 0.12)" },
+            warn: { border: "var(--amber)", bg: "rgba(240, 173, 78, 0.14)" },
+            error: { border: "var(--red)", bg: "rgba(240, 80, 80, 0.14)" }
+        };
+        const pal = colorMap[tone] || colorMap.success;
+        banner.style.borderColor = pal.border;
+        banner.style.background = pal.bg;
+        txt.innerText = `[${ts}] ${text}`;
+        banner.style.display = "flex";
+    }
+
+    function removeCompletedCard(card, onAfter) {
+        if (!card) {
+            if (onAfter) onAfter();
+            return;
+        }
+        card.style.transition = "opacity 0.25s ease, transform 0.25s ease";
+        card.style.opacity = "0";
+        card.style.transform = "translateY(-4px)";
+        setTimeout(() => {
+            if (card.parentNode) card.parentNode.removeChild(card);
+            if (onAfter) onAfter();
+        }, 260);
+    }
+
     async function applyRoutingItemsUI(items, triggerBtn) {
         const statusEl = document.getElementById("routingStatus");
-        const res = await fetch("/api/routing/apply", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ items })
-        });
-        const data = await res.json();
-        statusEl.style.color = data.ok ? "var(--green)" : "var(--amber)";
-        statusEl.innerText = data.message;
+        const collisionDecisions = {};
+        let data = null;
+        while (true) {
+            const res = await fetch("/api/routing/apply", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ items, collision_decisions: collisionDecisions })
+            });
+            data = await res.json();
+            if (data.collision_detected && data.collision) {
+                const choice = await promptDestinationCollision(data.collision);
+                const mid = data.collision.radarr_movie_id || (data.collision.extra && data.collision.extra.movie_id);
+                if (!mid) break;
+                collisionDecisions[String(mid)] = choice;
+                continue;
+            }
+            break;
+        }
+        statusEl.style.color = data && data.ok ? "var(--green)" : "var(--amber)";
+        statusEl.innerText = (data && data.message) || "Done.";
+        if (data && data.message) {
+            showActionStatusMessage(data.message, data.ok ? "success" : "warn");
+        }
         await runRoutingPreviewUI();
         refreshLogs();
     }
@@ -3164,6 +3535,125 @@
             body: JSON.stringify({ tmdb_id: tmdbId, ignore: ignoreFlag, title })
         });
         await runRoutingPreviewUI();
+    }
+
+    function openMoveRootModal(sourceRoot) {
+        document.getElementById("moveRootSourceInput").value = sourceRoot || "";
+        document.getElementById("moveRootTargetInput").value = "";
+        document.getElementById("moveRootRemoveOldToggle").checked = true;
+        const box = document.getElementById("moveRootPreviewBox");
+        box.style.display = "none";
+        box.innerHTML = "";
+        const st = document.getElementById("moveRootStatus");
+        st.style.color = "var(--muted)";
+        st.innerText = "Choose a destination folder and click Preview Move (Dry-Run) to verify space and impact.";
+        document.getElementById("executeMoveRootBtn").disabled = true;
+        openDialog("moveRootModal");
+    }
+
+    async function previewMoveRootUI() {
+        const src = document.getElementById("moveRootSourceInput").value.trim();
+        const dst = document.getElementById("moveRootTargetInput").value.trim();
+        const box = document.getElementById("moveRootPreviewBox");
+        const st = document.getElementById("moveRootStatus");
+        const execBtn = document.getElementById("executeMoveRootBtn");
+        const prevBtn = document.getElementById("previewMoveRootBtn");
+        execBtn.disabled = true;
+        prevBtn.disabled = true;
+        st.style.color = "var(--accent)";
+        st.innerText = "Scanning source root folder, checking disk space, and querying Radarr...";
+        try {
+            const res = await fetch("/api/root_folders/move_preview", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ source_root: src, target_root: dst })
+            });
+            const data = await res.json();
+            if (!data.ok || !data.preview) {
+                box.style.display = "none";
+                st.style.color = "var(--red)";
+                st.innerText = data.message || "Preview failed.";
+                return;
+            }
+            const p = data.preview;
+            const modeBadge = p.same_drive
+                ? `<span class="badge badge-online">Same Drive (Instant Rename)</span>`
+                : `<span class="badge badge-warn">Cross-Drive (${escapeHtml(p.source_drive)} &rarr; ${escapeHtml(p.target_drive)} Copy)</span>`;
+            const spaceBadge = p.has_space
+                ? `<span class="badge badge-online">Space OK (${p.free_gb} GB free)</span>`
+                : `<span class="badge badge-offline">Insufficient Space (${p.free_gb} GB free, need ${p.needed_gb} GB)</span>`;
+            const warnHtml = (p.warnings || []).length > 0
+                ? `<ul style="margin:8px 0 0 18px; color:var(--amber); font-size:12px;">${p.warnings.map(w => `<li>${escapeHtml(w)}</li>`).join("")}</ul>`
+                : "";
+            box.innerHTML = `
+                <div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
+                    ${modeBadge}
+                    ${spaceBadge}
+                    <span class="badge badge-drive">${p.total_gb} GB (${p.file_count} files / ${p.top_entries} items)</span>
+                </div>
+                <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:6px; font-size:12px;">
+                    <div><strong>Radarr Movies:</strong> ${p.radarr_movie_count}</div>
+                    <div><strong>Native Collections:</strong> ${p.radarr_collection_count}</div>
+                    <div><strong>Custom Collections:</strong> ${p.custom_collection_count}</div>
+                    <div><strong>Routing Rules:</strong> ${p.routing_rule_count}</div>
+                </div>
+                ${warnHtml}
+            `;
+            box.style.display = "block";
+            execBtn.disabled = !data.can_proceed;
+            st.style.color = data.can_proceed ? "var(--green)" : "var(--red)";
+            st.innerText = data.message;
+        } catch (err) {
+            box.style.display = "none";
+            st.style.color = "var(--red)";
+            st.innerText = `Preview error: ${err.message}`;
+        } finally {
+            prevBtn.disabled = false;
+        }
+    }
+
+    async function executeMoveRootUI() {
+        const src = document.getElementById("moveRootSourceInput").value.trim();
+        const dst = document.getElementById("moveRootTargetInput").value.trim();
+        const removeOld = document.getElementById("moveRootRemoveOldToggle").checked;
+        const st = document.getElementById("moveRootStatus");
+        const execBtn = document.getElementById("executeMoveRootBtn");
+        const prevBtn = document.getElementById("previewMoveRootBtn");
+        execBtn.disabled = true;
+        prevBtn.disabled = true;
+        st.style.color = "var(--accent)";
+        st.innerText = "Moving root folder... live progress is shown in the Job Queue / top status bar.";
+        try {
+            startJobStatusPolling();
+            const res = await fetch("/api/root_folders/move", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ source_root: src, target_root: dst, remove_old_root: removeOld })
+            });
+            const data = await res.json();
+            st.style.color = data.ok ? "var(--green)" : "var(--amber)";
+            st.innerText = data.message || (data.ok ? "Root folder moved." : "Move finished with warnings.");
+            showActionStatusMessage(data.message || "Root folder move finished.", data.ok ? "success" : "warn");
+            await loadConfig();
+            refreshLogs();
+        } catch (err) {
+            st.style.color = "var(--red)";
+            st.innerText = `Root folder move error: ${err.message}`;
+            execBtn.disabled = false;
+        } finally {
+            stopJobStatusPolling();
+            prevBtn.disabled = false;
+        }
+    }
+
+    function openMoveRootAfterBrowse(chosen) {
+        const src = document.getElementById("moveRootSourceInput").value.trim();
+        const base = src.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "";
+        const targetEl = document.getElementById("moveRootTargetInput");
+        if (targetEl && chosen && base && !chosen.toLowerCase().endsWith("\\" + base.toLowerCase())) {
+            targetEl.value = chosen.replace(/[\\/]+$/, "") + "\\" + base;
+        }
+        document.getElementById("executeMoveRootBtn").disabled = true;
     }
 
     function openUpdateCheckModal() {
@@ -3263,6 +3753,67 @@
         refreshLogs();
     }
 
+    function applyScanReport(report) {
+        if (!report) return;
+        const summary = document.getElementById("resultsSummary");
+        appliedScanSeq = Math.max(appliedScanSeq, Number(report.scan_seq || 0));
+        lastScanGroups = report.duplicate_groups || [];
+        groupStates = lastScanGroups.map(() => "pending");
+        lastIntakeItems = report.intake_candidates || [];
+        intakeStates = lastIntakeItems.map(() => "pending");
+        lastEmptyFolders = report.empty_movie_folders || [];
+        emptyFolderStates = lastEmptyFolders.map(() => "pending");
+        lastRadarrMissingOnDisk = report.radarr_missing_on_disk || [];
+        radarrMissingStates = lastRadarrMissingOnDisk.map(() => "pending");
+
+        if (report.default_staging_folder) {
+            populateStagingRootSelect(report.default_staging_folder);
+        } else {
+            populateStagingRootSelect();
+        }
+
+        if (report.naming_format) {
+            document.getElementById("namingFormatDisplay").innerText = report.naming_format;
+        }
+
+        let summaryHtml = `Scanned <strong>${report.scanned_files}</strong> movie file(s) &bull; Found <strong>${lastScanGroups.length}</strong> duplicate group(s) &bull; <strong>${lastIntakeItems.length}</strong> stranded intake movie(s) &bull; <strong>${lastEmptyFolders.length}</strong> no-video folder(s).`;
+        if (report.radarr_connected) {
+            summaryHtml += ` &bull; <span class="badge badge-online">Radarr TMDB Matched (${report.radarr_movies_indexed} movies)</span>`;
+        } else {
+            summaryHtml += ` &bull; <span class="badge badge-warn">Local Filename Matching</span>`;
+        }
+        if (report.offline_roots && report.offline_roots.length > 0) {
+            summaryHtml += ` &bull; <span class="badge badge-offline">Skipped ${report.offline_roots.length} offline folder(s)</span>`;
+        }
+        if (report.scanned_at) {
+            const timePart = String(report.scanned_at).split(" ")[1] || report.scanned_at;
+            const srcLabel = report.trigger_source === "auto" ? "Auto-Scan" : "Scanned";
+            summaryHtml += ` &bull; <span class="badge badge-drive">${srcLabel} ${escapeHtml(timePart)}</span>`;
+        }
+        summary.innerHTML = summaryHtml;
+
+        renderDuplicates();
+        renderIntakeQueue();
+        renderRadarrMissingOnDiskQueue();
+        renderEmptyFoldersQueue();
+    }
+
+    async function syncLatestScanResults() {
+        if (syncingScanResults || bulkRunning || actionQueueRunning) return;
+        syncingScanResults = true;
+        try {
+            const res = await fetch("/api/scan_results", { cache: "no-store" });
+            if (!res.ok) return;
+            const data = await res.json();
+            if (data && data.has_report && data.report && Number(data.scan_seq || 0) > appliedScanSeq) {
+                applyScanReport(data.report);
+            }
+        } catch (_) {
+        } finally {
+            syncingScanResults = false;
+        }
+    }
+
     async function runScan() {
         const btn = document.getElementById("scanBtn");
         const summary = document.getElementById("resultsSummary");
@@ -3278,37 +3829,7 @@
         try {
             const res = await fetch("/api/scan", { method: "POST" });
             const report = await res.json();
-            lastScanGroups = report.duplicate_groups || [];
-            groupStates = lastScanGroups.map(() => "pending");
-            lastIntakeItems = report.intake_candidates || [];
-            intakeStates = lastIntakeItems.map(() => "pending");
-            lastEmptyFolders = report.empty_movie_folders || [];
-            emptyFolderStates = lastEmptyFolders.map(() => "pending");
-
-            if (report.default_staging_folder) {
-                populateStagingRootSelect(report.default_staging_folder);
-            } else {
-                populateStagingRootSelect();
-            }
-
-            if (report.naming_format) {
-                document.getElementById("namingFormatDisplay").innerText = report.naming_format;
-            }
-
-            let summaryHtml = `Scanned <strong>${report.scanned_files}</strong> movie file(s) &bull; Found <strong>${lastScanGroups.length}</strong> duplicate group(s) &bull; <strong>${lastIntakeItems.length}</strong> stranded intake movie(s) &bull; <strong>${lastEmptyFolders.length}</strong> no-video folder(s).`;
-            if (report.radarr_connected) {
-                summaryHtml += ` &bull; <span class="badge badge-online">Radarr TMDB Matched (${report.radarr_movies_indexed} movies)</span>`;
-            } else {
-                summaryHtml += ` &bull; <span class="badge badge-warn">Local Filename Matching</span>`;
-            }
-            if (report.offline_roots && report.offline_roots.length > 0) {
-                summaryHtml += ` &bull; <span class="badge badge-offline">Skipped ${report.offline_roots.length} offline folder(s)</span>`;
-            }
-            summary.innerHTML = summaryHtml;
-
-            renderDuplicates();
-            renderIntakeQueue();
-            renderEmptyFoldersQueue();
+            applyScanReport(report);
         } catch (err) {
             summary.innerHTML = `<span style="color:var(--red);">Scan failed: ${escapeHtml(err.message)}</span>`;
         } finally {
@@ -3553,12 +4074,14 @@
             const data = await res.json();
             if (data.ok) {
                 groupStates[index] = "done";
-                if (msg) {
-                    msg.style.color = "var(--green)";
-                    msg.innerText = data.message;
-                }
-                if (btn) btn.innerText = "Completed";
-                if (card) card.style.borderColor = "var(--green)";
+                showActionStatusMessage(`Completed (${g.title}): ${data.message}`, "success");
+                removeCompletedCard(card, () => {
+                    const remaining = lastScanGroups.filter((_, i) => groupStates[i] !== "done" && groupStates[i] !== "skipped").length;
+                    const summaryEl = document.getElementById("resultsSummary");
+                    if (summaryEl && remaining === 0) {
+                        summaryEl.innerHTML = `<span style="color:var(--green);">All duplicate groups in this scan have been resolved.</span>`;
+                    }
+                });
             } else if (data.locked) {
                 const sched = await scheduleLockedRetry("duplicate_swap", g.title, g.winner.path, payload, data.message);
                 groupStates[index] = sched.ok ? "scheduled" : "failed";
@@ -3819,20 +4342,34 @@
 
         try {
             startJobStatusPolling();
-            const res = await fetch("/api/intake/import", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(payload)
-            });
-            const data = await res.json();
+            let reqPayload = Object.assign({}, payload);
+            let data = null;
+            while (true) {
+                const res = await fetch("/api/intake/import", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(reqPayload)
+                });
+                data = await res.json();
+                if (data.collision_detected && data.collision) {
+                    const choice = await promptDestinationCollision(data.collision);
+                    reqPayload.collision_resolution = choice;
+                    continue;
+                }
+                break;
+            }
             if (data.ok) {
                 intakeStates[index] = "done";
-                if (msg) {
-                    msg.style.color = "var(--green)";
-                    msg.innerText = data.message;
-                }
-                if (btn) btn.innerText = "Imported";
-                if (card) card.style.borderColor = "var(--green)";
+                showActionStatusMessage(`Completed (${item.title}): ${data.message}`, "success");
+                removeCompletedCard(card, () => {
+                    const remaining = lastIntakeItems.filter((_, i) => intakeStates[i] !== "done" && intakeStates[i] !== "skipped").length;
+                    const badge = document.getElementById("intakeCountBadge");
+                    if (badge) badge.innerText = String(remaining);
+                    if (remaining === 0) {
+                        const sec = document.getElementById("intakeSection");
+                        if (sec) sec.style.display = "none";
+                    }
+                });
             } else if (data.locked) {
                 const sched = await scheduleLockedRetry("intake_import", item.title, item.source.path, payload, data.message);
                 intakeStates[index] = sched.ok ? "scheduled" : "failed";
@@ -3911,6 +4448,139 @@
         btn.innerText = includeTracked
             ? `Prune All Listed Folders (${eligible.length})`
             : `Prune All Orphaned Folders (${eligible.length})`;
+    }
+
+    function renderRadarrMissingOnDiskQueue() {
+        const sec = document.getElementById("radarrMissingOnDiskSection");
+        const container = document.getElementById("radarrMissingOnDiskContainer");
+        const badge = document.getElementById("radarrMissingOnDiskBadge");
+        const searchEl = document.getElementById("globalSearchInput");
+        const q = searchEl ? searchEl.value.trim().toLowerCase() : "";
+
+        const remainingCount = lastRadarrMissingOnDisk.filter((_, i) => radarrMissingStates[i] !== "done" && radarrMissingStates[i] !== "skipped").length;
+        if (badge) badge.innerText = String(remainingCount);
+        if (!sec || !container) return;
+
+        if (lastRadarrMissingOnDisk.length === 0 || remainingCount === 0) {
+            sec.style.display = "none";
+            container.innerHTML = "";
+            return;
+        }
+        sec.style.display = "block";
+
+        const rows = lastRadarrMissingOnDisk
+            .map((item, idx) => ({ item, idx }))
+            .filter(({ item, idx }) => {
+                if (radarrMissingStates[idx] === "done" || radarrMissingStates[idx] === "skipped") return false;
+                if (!q) return true;
+                return (
+                    String(item.title || "").toLowerCase().includes(q) ||
+                    String(item.file_path || "").toLowerCase().includes(q) ||
+                    String(item.drive || "").toLowerCase().includes(q)
+                );
+            });
+
+        if (rows.length === 0) {
+            container.innerHTML = `<div class="card" style="color:var(--muted); font-size:13px;">No matching missing-in-Radarr movies for your search filter.</div>`;
+            return;
+        }
+
+        container.innerHTML = rows.map(({ item, idx }) => {
+            const mismatchBadge = item.path_mismatch
+                ? `<span class="badge badge-warn">Path Mismatch (Will Update Radarr)</span>`
+                : `<span class="badge badge-online">In Expected Folder (Needs Rescan)</span>`;
+            const expLine = item.path_mismatch && item.radarr_expected_path
+                ? `<div style="font-size:11px; color:var(--amber); margin-top:2px;">Radarr currently points to: <code>${escapeHtml(item.radarr_expected_path)}</code></div>`
+                : "";
+            return `
+                <article class="card" id="missing-radarr-card-${idx}" style="margin-bottom:10px;">
+                    <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap;">
+                        <div style="min-width:0; flex:1;">
+                            <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-bottom:4px;">
+                                <strong>${escapeHtml(item.title)}</strong>
+                                <span class="badge badge-drive">${escapeHtml(item.drive)}</span>
+                                <span class="badge badge-drive">${item.size_gb} GB</span>
+                                ${mismatchBadge}
+                            </div>
+                            <div style="font-size:12px; color:var(--muted); word-break:break-all; font-family:Consolas, monospace;">${escapeHtml(item.file_path)}</div>
+                            ${expLine}
+                            <div id="missing-radarr-status-${idx}" style="font-size:12px; margin-top:4px; color:var(--muted);"></div>
+                        </div>
+                        <div style="display:flex; gap:6px; align-items:center; flex-shrink:0;">
+                            <button type="button" class="btn-green btn-sm" id="missing-radarr-btn-${idx}" data-reimport-missing-idx="${idx}">${escapeHtml(item.action_hint || "Import / Rescan in Radarr")}</button>
+                            <button type="button" class="btn-secondary btn-sm" id="missing-radarr-skip-${idx}" data-skip-missing-idx="${idx}">Skip</button>
+                        </div>
+                    </div>
+                </article>
+            `;
+        }).join("");
+    }
+
+    async function reimportMissingRadarrIndices(indices) {
+        const valid = (indices || []).filter(i => lastRadarrMissingOnDisk[i] && radarrMissingStates[i] !== "done" && radarrMissingStates[i] !== "skipped");
+        if (valid.length === 0) return;
+
+        valid.forEach(i => {
+            const btn = document.getElementById(`missing-radarr-btn-${i}`);
+            const skipBtn = document.getElementById(`missing-radarr-skip-${i}`);
+            const msg = document.getElementById(`missing-radarr-status-${i}`);
+            if (btn) { btn.disabled = true; btn.innerText = "Importing..."; }
+            if (skipBtn) skipBtn.disabled = true;
+            if (msg) { msg.style.color = "var(--accent)"; msg.innerText = "Syncing path & triggering Radarr RescanMovie..."; }
+        });
+
+        try {
+            startJobStatusPolling();
+            const res = await fetch("/api/radarr/reimport_missing", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ items: valid.map(i => lastRadarrMissingOnDisk[i]) })
+            });
+            const data = await res.json();
+            const okIds = new Set((data.imported || []).map(x => String(x.radarr_movie_id)));
+            const failMap = new Map((data.failed || []).map(x => [String(x.radarr_movie_id), x.message]));
+
+            valid.forEach(i => {
+                const it = lastRadarrMissingOnDisk[i];
+                const card = document.getElementById(`missing-radarr-card-${i}`);
+                const btn = document.getElementById(`missing-radarr-btn-${i}`);
+                const skipBtn = document.getElementById(`missing-radarr-skip-${i}`);
+                const msg = document.getElementById(`missing-radarr-status-${i}`);
+                if (okIds.has(String(it.radarr_movie_id))) {
+                    radarrMissingStates[i] = "done";
+                    removeCompletedCard(card, () => {
+                        const rem = lastRadarrMissingOnDisk.filter((_, idx) => radarrMissingStates[idx] !== "done" && radarrMissingStates[idx] !== "skipped").length;
+                        const badge = document.getElementById("radarrMissingOnDiskBadge");
+                        if (badge) badge.innerText = String(rem);
+                        if (rem === 0) {
+                            const sec = document.getElementById("radarrMissingOnDiskSection");
+                            if (sec) sec.style.display = "none";
+                        }
+                    });
+                } else {
+                    radarrMissingStates[i] = "failed";
+                    if (msg) { msg.style.color = "var(--red)"; msg.innerText = failMap.get(String(it.radarr_movie_id)) || data.message || "Import failed."; }
+                    if (btn) { btn.disabled = false; btn.innerText = "Retry Import"; }
+                    if (skipBtn) skipBtn.disabled = false;
+                }
+            });
+            if (data.message) {
+                showActionStatusMessage(data.message, data.ok ? "success" : "warn");
+            }
+        } catch (err) {
+            valid.forEach(i => {
+                radarrMissingStates[i] = "failed";
+                const btn = document.getElementById(`missing-radarr-btn-${i}`);
+                const skipBtn = document.getElementById(`missing-radarr-skip-${i}`);
+                const msg = document.getElementById(`missing-radarr-status-${i}`);
+                if (msg) { msg.style.color = "var(--red)"; msg.innerText = `Error: ${err.message}`; }
+                if (btn) { btn.disabled = false; btn.innerText = "Retry Import"; }
+                if (skipBtn) skipBtn.disabled = false;
+            });
+        } finally {
+            stopJobStatusPolling();
+            refreshLogs();
+        }
     }
 
     function renderEmptyFoldersQueue() {
@@ -4034,9 +4704,16 @@
                 const card = document.getElementById(`empty-card-${i}`);
                 if (prunedMap.has(key)) {
                     emptyFolderStates[i] = "done";
-                    if (msg) { msg.style.color = "var(--green)"; msg.innerText = prunedMap.get(key); }
-                    if (pBtn) { pBtn.disabled = true; pBtn.innerText = "Pruned"; }
-                    if (card) card.style.borderColor = "var(--green)";
+                    showActionStatusMessage(`Pruned: ${prunedMap.get(key)}`, "success");
+                    removeCompletedCard(card, () => {
+                        const remaining = lastEmptyFolders.filter((_, idx) => emptyFolderStates[idx] !== "done" && emptyFolderStates[idx] !== "skipped").length;
+                        const badge = document.getElementById("emptyFoldersCountBadge");
+                        if (badge) badge.innerText = String(remaining);
+                        if (remaining === 0) {
+                            const sec = document.getElementById("emptyFoldersSection");
+                            if (sec) sec.style.display = "none";
+                        }
+                    });
                 } else {
                     emptyFolderStates[i] = "failed";
                     const errTxt = skippedMap.get(key) || data.message || "Could not prune folder.";
@@ -4192,12 +4869,18 @@
                 const typeControl = d.can_toggle
                     ? `<button type="button" class="badge-btn ${typeBadgeClass}" data-toggle-drive="${escapeHtml(d.drive)}" data-next-type="${nextType}" title="Click to set ${escapeHtml(d.drive)} as ${nextType}">${escapeHtml(d.media_type)}${d.manual_override ? " (Manual)" : ""} &#x21C4; ${nextType}</button>`
                     : `<span class="badge ${typeBadgeClass}">${escapeHtml(d.media_type)}</span>`;
+                const consolidateBtn = d.eligible
+                    ? `<button type="button" class="btn-secondary btn-sm" data-consolidate-drive="${escapeHtml(d.drive)}" title="Run Windows defrag ${escapeHtml(d.drive)} /X to consolidate free space on this spinning HDD (requires Administrator)">Consolidate Free Space (/X)</button>`
+                    : "";
                 return `
                     <li class="folder-item" style="flex-direction:column; align-items:flex-start; gap:4px;">
-                        <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px;">
-                            <span class="badge badge-drive">${escapeHtml(d.drive)}</span>
-                            ${typeControl}
-                            <span class="badge ${d.eligible ? 'badge-online' : 'badge-offline'}">${d.eligible ? 'Eligible' : 'Skipped'}</span>
+                        <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; width:100%; gap:6px;">
+                            <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px;">
+                                <span class="badge badge-drive">${escapeHtml(d.drive)}</span>
+                                ${typeControl}
+                                <span class="badge ${d.eligible ? 'badge-online' : 'badge-offline'}">${d.eligible ? 'Eligible' : 'Skipped'}</span>
+                            </div>
+                            ${consolidateBtn}
                         </div>
                         <div style="font-size:12px; color:var(--muted);">${escapeHtml(d.reason)}</div>
                     </li>
@@ -4211,6 +4894,35 @@
             clearInterval(maintPollTimer);
             maintPollTimer = null;
             refreshLogs();
+        }
+    }
+
+    async function consolidateDriveFreeSpace(drive) {
+        const feedback = document.getElementById("maintFeedback");
+        if (feedback) {
+            feedback.style.color = "var(--muted)";
+            feedback.innerText = `Starting free-space consolidation (defrag ${drive} /X)...`;
+        }
+        try {
+            const res = await fetch("/api/maintenance/consolidate_free_space", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ drive })
+            });
+            const data = await res.json();
+            if (feedback) {
+                feedback.style.color = data.ok ? "var(--green)" : "var(--amber)";
+                feedback.innerText = data.message || (data.ok ? "Started." : "Blocked.");
+            }
+            if (data.maintenance) {
+                renderMaintenanceUI(data.maintenance, false);
+            }
+            refreshLogs();
+        } catch (err) {
+            if (feedback) {
+                feedback.style.color = "var(--red)";
+                feedback.innerText = `Consolidation request failed: ${err.message}`;
+            }
         }
     }
 
@@ -4989,6 +5701,7 @@
             const data = await res.json();
             statusEl.style.color = data.ok ? "var(--green)" : "var(--amber)";
             statusEl.innerText = data.message;
+            showActionStatusMessage(data.message, data.ok ? "success" : "warn");
             if (data.ok) {
                 collectionRootNotes[key] = data.message;
                 if (data.overview) {
@@ -5038,19 +5751,32 @@
                 statusEl.innerText = `No eligible movies to move in '${entry.name}' (all remaining movies are 0 KB or ignored).`;
                 return;
             }
-            const res = await fetch("/api/collections/bulk_move", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    collection_name: entry.name,
-                    collection_id: type === "native" ? entry.id : null,
-                    movie_ids: targetMovieList.map(m => m.radarr_id).filter(Boolean),
-                    target_root_folder: targetRoot,
-                    create_if_missing: createIfMissing,
-                    skip_zero_kb_movies: appConfig.skip_zero_kb_movies !== false
-                })
-            });
-            const data = await res.json();
+            const collisionDecisions = {};
+            let data = null;
+            while (true) {
+                const res = await fetch("/api/collections/bulk_move", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        collection_name: entry.name,
+                        collection_id: type === "native" ? entry.id : null,
+                        movie_ids: targetMovieList.map(m => m.radarr_id).filter(Boolean),
+                        target_root_folder: targetRoot,
+                        create_if_missing: createIfMissing,
+                        skip_zero_kb_movies: appConfig.skip_zero_kb_movies !== false,
+                        collision_decisions: collisionDecisions
+                    })
+                });
+                data = await res.json();
+                if (data.collision_detected && data.collision) {
+                    const choice = await promptDestinationCollision(data.collision);
+                    const mid = data.collision.radarr_movie_id || (data.collision.extra && data.collision.extra.movie_id);
+                    if (!mid) break;
+                    collisionDecisions[String(mid)] = choice;
+                    continue;
+                }
+                break;
+            }
             if (!data.ok && data.detail && data.detail.needs_create) {
                 pendingCreateRootMove = { key, selectId, triggerBtn };
                 document.getElementById("createRootSummary").innerHTML =
@@ -5063,6 +5789,7 @@
             }
             statusEl.style.color = data.ok ? "var(--green)" : "var(--amber)";
             statusEl.innerText = data.message;
+            showActionStatusMessage(data.message, data.ok ? "success" : "warn");
             renderJobProgressUI({
                 active: false,
                 job_name: `Bulk Move: ${entry.name}`,
@@ -5135,6 +5862,7 @@
             closeDialog("bulkDeleteModal");
             statusEl.style.color = data.ok ? "var(--green)" : "var(--amber)";
             statusEl.innerText = data.message;
+            showActionStatusMessage(data.message, data.ok ? "success" : "warn");
             if (data.overview) {
                 collectionsOverview = data.overview;
                 renderCollectionsUI();
@@ -5251,6 +5979,7 @@
             if (data.quarantine) renderQuarantineUI(data.quarantine);
             statusEl.style.color = data.ok ? "var(--green)" : "var(--amber)";
             statusEl.innerText = data.message;
+            showActionStatusMessage(data.message, data.ok ? "success" : "warn");
         } catch (err) {
             statusEl.style.color = "var(--red)";
             statusEl.innerText = `Purge failed: ${err.message}`;
@@ -5371,6 +6100,7 @@
         document.getElementById("globalSearchInput").addEventListener("input", () => {
             renderDuplicates();
             renderIntakeQueue();
+            renderRadarrMissingOnDiskQueue();
             renderEmptyFoldersQueue();
         });
         document.getElementById("stagingRootSelect").addEventListener("change", async () => {
@@ -5591,6 +6321,11 @@
                 toggleFolderIgnoredState(ignBtn.dataset.toggleIgnorePath, ignBtn.dataset.toggleIgnoreVal === "1");
                 return;
             }
+            const moveRootBtn = e.target.closest("[data-move-root-folder]");
+            if (moveRootBtn) {
+                openMoveRootModal(moveRootBtn.dataset.moveRootFolder);
+                return;
+            }
             const impBtn = e.target.closest("[data-mark-import-path]");
             if (impBtn) {
                 startOrCancelImportFolderMove(impBtn.dataset.markImportPath, impBtn);
@@ -5671,17 +6406,86 @@
         document.getElementById("maintRunNowBtn").addEventListener("click", runMaintenanceNow);
         document.getElementById("maintStopBtn").addEventListener("click", stopMaintenanceNow);
         document.getElementById("maintDriveList").addEventListener("click", (e) => {
-            const btn = e.target.closest("[data-toggle-drive]");
-            if (btn) {
-                setDriveMediaType(btn.dataset.toggleDrive, btn.dataset.nextType);
+            const toggleBtn = e.target.closest("[data-toggle-drive]");
+            if (toggleBtn) {
+                setDriveMediaType(toggleBtn.dataset.toggleDrive, toggleBtn.dataset.nextType);
+                return;
+            }
+            const consBtn = e.target.closest("[data-consolidate-drive]");
+            if (consBtn) {
+                consolidateDriveFreeSpace(consBtn.dataset.consolidateDrive);
+            }
+        });
+        document.getElementById("collisionKeepRecommendedBtn").addEventListener("click", () => {
+            finishCollisionPrompt(activeCollisionRecommended);
+        });
+        document.getElementById("collisionKeepOtherBtn").addEventListener("click", () => {
+            finishCollisionPrompt(activeCollisionRecommended === "keep_source" ? "keep_destination" : "keep_source");
+        });
+        document.getElementById("collisionSkipBtn").addEventListener("click", () => finishCollisionPrompt("skip"));
+        document.getElementById("collisionCloseBtn").addEventListener("click", () => finishCollisionPrompt("skip"));
+        document.getElementById("dismissActionStatusBtn").addEventListener("click", () => {
+            const b = document.getElementById("actionStatusBanner");
+            if (b) b.style.display = "none";
+        });
+        document.getElementById("browseMoveRootTargetBtn").addEventListener("click", async () => {
+            const chosen = await openInAppPathBrowser({ mode: "folder", title: "Select Destination Parent Folder or Drive" });
+            if (chosen) {
+                document.getElementById("moveRootTargetInput").value = chosen;
+                openMoveRootAfterBrowse(chosen);
+            }
+        });
+        document.getElementById("moveRootTargetInput").addEventListener("input", () => {
+            document.getElementById("executeMoveRootBtn").disabled = true;
+        });
+        document.getElementById("previewMoveRootBtn").addEventListener("click", previewMoveRootUI);
+        document.getElementById("executeMoveRootBtn").addEventListener("click", executeMoveRootUI);
+        document.getElementById("reimportAllMissingBtn").addEventListener("click", () => {
+            const allIdx = lastRadarrMissingOnDisk.map((_, i) => i).filter(i => radarrMissingStates[i] !== "done" && radarrMissingStates[i] !== "skipped");
+            reimportMissingRadarrIndices(allIdx);
+        });
+        document.getElementById("radarrMissingOnDiskContainer").addEventListener("click", (e) => {
+            const impBtn = e.target.closest("[data-reimport-missing-idx]");
+            if (impBtn) {
+                reimportMissingRadarrIndices([parseInt(impBtn.dataset.reimportMissingIdx, 10)]);
+                return;
+            }
+            const skipBtn = e.target.closest("[data-skip-missing-idx]");
+            if (skipBtn) {
+                const idx = parseInt(skipBtn.dataset.skipMissingIdx, 10);
+                radarrMissingStates[idx] = "skipped";
+                removeCompletedCard(document.getElementById(`missing-radarr-card-${idx}`), renderRadarrMissingOnDiskQueue);
             }
         });
     }
 
+    function setupTabReuseCoordination() {
+        window.name = "radarr_companion_ui";
+        document.addEventListener("visibilitychange", () => {
+            if (!document.hidden) fetchJobStatusNow();
+        });
+        window.addEventListener("focus", () => {
+            fetchJobStatusNow();
+        });
+        if (typeof BroadcastChannel === "function") {
+            try {
+                const ch = new BroadcastChannel("arr_companion_radarr");
+                ch.addEventListener("message", (ev) => {
+                    if (ev.data && ev.data.type === "tab_opened") {
+                        fetchJobStatusNow();
+                    }
+                });
+                ch.postMessage({ type: "tab_opened", ts: Date.now() });
+            } catch (_) {}
+        }
+    }
+
     document.addEventListener("DOMContentLoaded", () => {
         wireEventListeners();
-        loadConfig();
+        setupTabReuseCoordination();
+        loadConfig().then(() => syncLatestScanResults());
         startSessionHeartbeat();
+        startDriveStorageAutoRefresh();
     });
 </script>
 </body>
