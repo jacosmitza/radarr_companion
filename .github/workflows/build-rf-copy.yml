@@ -48,12 +48,23 @@ jobs:
           (New-Object System.Random).NextBytes($bytes)
           [System.IO.File]::WriteAllBytes($src, $bytes)
           & $exe --src $src --dst $dst --verify
-          if ($LASTEXITCODE -ne 0) { throw "rf_copy smoke test failed with exit code $LASTEXITCODE" }
-          if ((Get-Item $dst).Length -ne 4MB) { throw "Size mismatch after rf_copy smoke test" }
+          if ($LASTEXITCODE -ne 0) { throw "rf_copy buffered smoke test failed with exit code $LASTEXITCODE" }
+          if ((Get-Item $dst).Length -ne 4MB) { throw "Size mismatch after rf_copy buffered smoke test" }
+
+          # Also test >= 16 MiB unaligned-tail file to exercise Direct I/O + FileAllocationInfo + tail copy
+          $srcBig = Join-Path $tmp "src_big.bin"
+          $dstBig = Join-Path $tmp "dst_big.bin"
+          $bigLen = (18 * 1024 * 1024) + 777
+          [byte[]]$bigBytes = New-Object byte[] $bigLen
+          (New-Object System.Random).NextBytes($bigBytes)
+          [System.IO.File]::WriteAllBytes($srcBig, $bigBytes)
+          & $exe --src $srcBig --dst $dstBig --verify
+          if ($LASTEXITCODE -ne 0) { throw "rf_copy Direct I/O smoke test failed with exit code $LASTEXITCODE" }
+          if ((Get-Item $dstBig).Length -ne $bigLen) { throw "Size mismatch after rf_copy Direct I/O smoke test" }
           Remove-Item -Recurse -Force $tmp
 
       - name: Upload rf_copy.exe artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v6
         with:
           name: rf_copy-win64
           path: |
