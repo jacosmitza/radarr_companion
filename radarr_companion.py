@@ -4745,6 +4745,33 @@ def _scan_all_drives_locked(cfg, jid, trigger_source="manual"):
     return report
 
 
+def _safe_update_radarr_movie_path(cfg, movie_obj, new_path, new_root=None, timeout=12):
+    """
+    Safely updates a movie's path & rootFolderPath in Radarr v3/v7 via PUT /api/v3/movie/{id}?moveFiles=false.
+    Strips read-only nested objects (movieFile, statistics, collection) and keeps folderName in sync
+    so Radarr v7 never persists a NULL MovieFiles.RelativePath on path relocation.
+    """
+    if not isinstance(movie_obj, dict) or movie_obj.get("id") is None:
+        raise ValueError("Invalid Radarr movie object")
+    norm_path = os.path.normpath(str(new_path or "").strip())
+    if not norm_path or not os.path.isabs(norm_path):
+        raise ValueError(f"Invalid absolute movie path: {new_path!r}")
+    norm_root = os.path.normpath(str(new_root or os.path.dirname(norm_path)).strip())
+    if not norm_root or not os.path.isabs(norm_root):
+        norm_root = os.path.dirname(norm_path)
+
+    clean = dict(movie_obj)
+    for ro_key in ("movieFile", "statistics", "collection"):
+        clean.pop(ro_key, None)
+    clean["path"] = norm_path
+    clean["folderName"] = norm_path
+    clean["rootFolderPath"] = norm_root
+
+    mid = int(clean["id"])
+    with RADARR_WRITE_LOCK:
+        return radarr_api_request(cfg, f"/api/v3/movie/{mid}?moveFiles=false", method="PUT", payload=clean, timeout=timeout)
+
+
 def reimport_missing_radarr_movies(payload, cfg):
     """
     Imports/rescans movies whose video files already exist on disk in a Library folder
@@ -4788,10 +4815,7 @@ def reimport_missing_radarr_movies(payload, cfg):
                 new_path = os.path.normcase(os.path.abspath(folder)) if folder else ""
                 updated_path = False
                 if folder and new_path and cur_path != new_path:
-                    cur_m["path"] = folder
-                    if root:
-                        cur_m["rootFolderPath"] = root
-                    radarr_api_request(cfg, f"/api/v3/movie/{int(mid)}?moveFiles=false", method="PUT", payload=cur_m, timeout=12)
+                    _safe_update_radarr_movie_path(cfg, cur_m, folder, new_root=root or os.path.dirname(folder), timeout=12)
                     updated_path = True
                 trigger_radarr_rescan(cfg, radarr_movie_id=int(mid), movie_title_hint=title)
                 detail = f"Updated Radarr path -> {folder} & triggered RescanMovie" if updated_path else "Triggered Radarr RescanMovie to import file on disk"
@@ -5426,9 +5450,7 @@ def execute_intake_import(payload, cfg, collision_out=None):
                     try:
                         _, cur_m = radarr_api_request(cfg, f"/api/v3/movie/{int(radarr_movie_id)}", method="GET", timeout=8)
                         if isinstance(cur_m, dict) and cur_m.get("id") is not None:
-                            cur_m["path"] = os.path.normpath(final_folder)
-                            cur_m["rootFolderPath"] = os.path.normpath(staging_root or os.path.dirname(final_folder))
-                            radarr_api_request(cfg, f"/api/v3/movie/{int(radarr_movie_id)}?moveFiles=false", method="PUT", payload=cur_m, timeout=12)
+                            _safe_update_radarr_movie_path(cfg, cur_m, final_folder, new_root=staging_root or os.path.dirname(final_folder), timeout=12)
                     except Exception as exc:
                         log_event(f"Collision Resolve: Radarr path update warning: {exc}", "WARN")
                 trigger_radarr_rescan(cfg, radarr_movie_id=radarr_movie_id, movie_title_hint=movie_title)
@@ -5499,9 +5521,7 @@ def execute_intake_import(payload, cfg, collision_out=None):
                     cur_path = os.path.normcase(os.path.abspath(cur_m.get("path") or "")) if cur_m.get("path") else ""
                     new_path_norm = os.path.normcase(os.path.abspath(final_folder))
                     if cur_path != new_path_norm:
-                        cur_m["path"] = os.path.normpath(final_folder)
-                        cur_m["rootFolderPath"] = os.path.normpath(staging_root or os.path.dirname(final_folder))
-                        radarr_api_request(cfg, f"/api/v3/movie/{int(radarr_movie_id)}?moveFiles=false", method="PUT", payload=cur_m, timeout=12)
+                        _safe_update_radarr_movie_path(cfg, cur_m, final_folder, new_root=staging_root or os.path.dirname(final_folder), timeout=12)
                         log_event(f"Intake Import: Updated Radarr API path for '{movie_title}' -> {final_folder}", "INFO")
             except Exception as exc:
                 log_event(f"Intake Import: Radarr path update warning for '{movie_title}': {exc}", "WARN")
@@ -6568,10 +6588,7 @@ def bulk_move_collection(payload, cfg):
             update_job_progress(status=f"Updating Radarr API paths for {len(moved_records)} moved movie(s)...")
         for mid, title, m, dst_path in moved_records:
             try:
-                m_updated = dict(m)
-                m_updated["rootFolderPath"] = target_root
-                m_updated["path"] = dst_path
-                radarr_api_request(cfg, f"/api/v3/movie/{mid}?moveFiles=false", method="PUT", payload=m_updated, timeout=12)
+                _safe_update_radarr_movie_path(cfg, m, dst_path, new_root=target_root, timeout=12)
                 moved += 1
                 log_event(f"Bulk Move [{collection_name}]: Updated Radarr API path for '{title}' -> {dst_path}", "INFO")
             except Exception as exc:
@@ -8156,10 +8173,7 @@ def execute_root_folder_move(payload, cfg):
                 # Update only if new_mp exists OR (old_mp is gone and nothing failed/cancelled)
                 if os.path.exists(win_long_path(new_mp)) or (not os.path.exists(win_long_path(old_mp)) and not failed and not cancelled):
                     try:
-                        m_upd = dict(m)
-                        m_upd["rootFolderPath"] = dst_abs
-                        m_upd["path"] = new_mp
-                        radarr_api_request(cfg, f"/api/v3/movie/{mid}?moveFiles=false", method="PUT", payload=m_upd, timeout=12)
+                        _safe_update_radarr_movie_path(cfg, m, new_mp, new_root=dst_abs, timeout=12)
                         updated_movies += 1
                     except Exception as exc:
                         failed.append(f"Radarr API ({m.get('title', mid)}): {exc}")
