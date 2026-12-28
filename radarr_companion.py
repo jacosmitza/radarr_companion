@@ -89,7 +89,7 @@ else:
     RESOURCE_DIR = BASE_DIR
 
 APP_NAME = "Radarr Companion"
-APP_VERSION = "2.0.3"
+APP_VERSION = "2.0.4"
 GITHUB_REPO = "jacosmitza/radarr_companion"
 DB_FILE = os.path.join(BASE_DIR, "radarr_companion.db")
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")  # Legacy JSON (auto-migrated to radarr_companion.db)
@@ -189,7 +189,7 @@ DEFAULT_CONFIG = {
 }
 
 LOG_LOCK = threading.Lock()
-RADARR_WRITE_LOCK = threading.Lock()
+RADARR_WRITE_LOCK = threading.RLock()
 ACTIVITY_LOG = []
 LOG_LINE_REGEX = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] \[([A-Z]+)\] (.*)$")
 
@@ -4768,8 +4768,7 @@ def _safe_update_radarr_movie_path(cfg, movie_obj, new_path, new_root=None, time
     clean["rootFolderPath"] = norm_root
 
     mid = int(clean["id"])
-    with RADARR_WRITE_LOCK:
-        return radarr_api_request(cfg, f"/api/v3/movie/{mid}?moveFiles=false", method="PUT", payload=clean, timeout=timeout)
+    return radarr_api_request(cfg, f"/api/v3/movie/{mid}?moveFiles=false", method="PUT", payload=clean, timeout=timeout)
 
 
 def reimport_missing_radarr_movies(payload, cfg):
